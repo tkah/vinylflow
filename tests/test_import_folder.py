@@ -397,3 +397,13 @@ def test_background_prep_runs_a_few_files_at_a_time(env, monkeypatch):
 
     asyncio.run(scenario())
     assert api.PREP_CONCURRENCY == 2 and peak == 2 and len(releases) == 6
+
+
+# ---- adopted from upstream ----
+
+def test_import_refuses_a_symlinked_directory_leaving_the_folder(env):
+    imp, _, tmp = env
+    _wav(tmp / "outside" / "o.wav")
+    (imp / "linkdir").symlink_to(tmp / "outside", target_is_directory=True)
+    body = _import("linkdir/o.wav")
+    assert body["files"] == [] and "outside" in body["skipped"][0]["reason"]

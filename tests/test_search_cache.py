@@ -249,3 +249,38 @@ def test_search_endpoint_refuses_out_of_range_page_sizes(monkeypatch, max_result
         response = client.post("/api/search", json={"query": "q", "max_results": max_results})
     assert response.status_code == 422
     assert calls == [], "never reaches Discogs"
+
+
+# ---- adopted from upstream ----
+
+def test_search_basic_skips_hits_without_an_id():
+    handler = make(FakeClient([_hit(1, id=None), _hit(2)]))
+    assert [r["id"] for r in handler.search_basic("q", 5)] == [2]
+
+
+@pytest.mark.parametrize("max_results", [1, 12, api.SEARCH_MAX_RESULTS])
+def test_search_endpoint_accepts_page_sizes_in_range(monkeypatch, max_results):
+    calls = _search_endpoint(monkeypatch, 3)
+    with TestClient(api.app) as client:
+        response = client.post("/api/search", json={"query": "q", "max_results": max_results})
+    assert response.status_code == 200
+    assert calls == [("q", max_results, 1)]
+
+
+def test_search_endpoint_returns_cards_without_tracklists(monkeypatch):
+    calls = []
+
+    class Handler:
+        def search_basic(self, query, max_results=5, page=1):
+            calls.append((query, max_results, page))
+            return [{"id": 1, "artist": "A", "title": "T"}]
+
+    monkeypatch.setattr(api, "metadata_handler", Handler())
+    with TestClient(api.app) as client:
+        response = client.post("/api/search", json={"query": "q", "max_results": 12})
+    assert response.status_code == 200
+    assert calls == [("q", 12, 1)]
+    assert response.json() == {
+        "results": [{"id": 1, "artist": "A", "title": "T", "tracks": None}],
+        "has_more": False,
+    }

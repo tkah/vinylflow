@@ -264,3 +264,15 @@ def test_a_found_side_change_keeps_the_placement_without_gaps_inside_sides():
     g = guided_by_alignment(db, F, ms, me, [None] * 8, side_breaks=[4])
     assert g is not None and g.model == "align-even"
     assert per_side(g, spans) == [4, 4] and in_noise(g, stretches) == []
+
+
+# ---- adopted from upstream ----
+
+def test_a_span_with_more_candidates_than_the_cap_gives_up_for_the_count_ladder(monkeypatch):
+    """A span this crowded means no sides were found on a very long capture: past
+    MAX_EVEN_CANDIDATES guided_without_lengths returns None so the endpoint uses the count ladder.
+    (A quality guard: MAX_ALIGN_CANDIDATES is what bounds the memory.)"""
+    db, ms, me, _spans, _stretches = recording([[180] * 4])
+    assert guided_by_alignment(db, F, ms, me, [None] * 4) is not None
+    monkeypatch.setattr(tb, "MAX_EVEN_CANDIDATES", 1)
+    assert guided_by_alignment(db, F, ms, me, [None] * 4) is None
