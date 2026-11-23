@@ -167,6 +167,18 @@ assert.strictEqual(vinylApp().playerVolume, 1, 'no localStorage at all');
     app.destroyWaveform();
     assert.strictEqual(app.fallbackAudioUrl, '');
 
+    // ---- the source itself is gone or changed (410/409): /api/audio answers the same, so no
+    // fallback player that can never play; the toast carries the server's reason (upstream #100) ----
+    for (const status of [410, 409]) {
+        media = fakeMedia(); waveform = fakeWaveSurfer(media); install(media, waveform);
+        global.fetch = async () => ({ ok: false, status, json: async () => ({ detail: 'The source file is gone.' }) });
+        app = mkApp();
+        await app.initWaveform();
+        assert.strictEqual(app.fallbackAudioUrl, '', status + ': no fallback player for a source the server refuses');
+        assert.strictEqual(app.waveform, null, status + ': the half-built waveform is still torn down');
+        assert.ok(app.toasts.some(t => /source file is gone/.test(t.message)), status + ': the reason is shown');
+    }
+
     // ---- a failure after load() set the source (the audio request fails): same cleanup ----
     media = fakeMedia(); waveform = fakeWaveSurfer(media); install(media, waveform);
     waveform.load = async () => { throw new Error('audio failed'); };
@@ -419,6 +431,17 @@ assert.strictEqual(vinylApp().playerVolume, 1, 'no localStorage at all');
     assert.ok(!app.toasts.at(-1).action, 'no action for seconds >= 60');
     app.setTrackLength(0, '3.59', { value: '' });
     assert.strictEqual(app.toasts.at(-1).action.label, 'Use 3:59', 'seconds below 60 still get the offer');
+
+    // ---- "3.5" (one decimal) is refused too, with no guess at 3:05 / 3:30 / 3:50; "45.5" s stays valid (upstream #99) ----
+    app = dragApp([track(1, 10, 235), track(2, 235, 470)]);
+    const short = { value: '3.5' };
+    assert.strictEqual(app.setTrackLength(0, '3.5', short), false);
+    assert.strictEqual(short.value, '3:45');
+    assert.deepStrictEqual(app.detectedTracks.map(t => [t.start, t.end]), [[10, 235], [235, 470]], '3.5 changes nothing');
+    assert.strictEqual(app.toasts.at(-1).message, 'Type a length like 3:45 (minutes:seconds).');
+    assert.ok(!app.toasts.at(-1).action, 'no action for an ambiguous one-decimal length');
+    assert.notStrictEqual(app.setTrackLength(0, '45.5', { value: '' }), false, '45.5 is a length in seconds');
+    assert.strictEqual(app.detectedTracks[0].end, 55.5);
 
     finished = true;
     console.log('pr99_review ok');

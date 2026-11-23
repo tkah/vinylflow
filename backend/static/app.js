@@ -19,8 +19,9 @@ const IGNORED_TRACK_COLOR = 'rgba(120, 120, 120, 0.15)';
 const MIN_TRACK_LENGTH = 1;
 // Cuts closer than this are "touching": the neighbour follows when a shared cut moves (seconds)
 const TOUCHING_CUTS_S = 0.05;
-// "3.45" typed as a length: seconds by our parser, but almost always meant as m:ss
-const MINUTES_DOT_SECONDS_PATTERN = /^\d{1,2}\.\d{2}$/;
+// "3.45" typed as a length: seconds by our parser, but almost always meant as m:ss.
+// "3.5" too (3:05? 3:30? 3:50?), while "45.5" stays a valid length in seconds
+const MINUTES_DOT_SECONDS_PATTERN = /^(\d{1,2}\.\d{2}|\d\.\d)$/;
 // ... offered as m:ss only while its seconds are below this
 const SECONDS_PER_MINUTE = 60;
 // A dragged region that ends further than this from the requested edge was clamped (seconds)
@@ -4869,7 +4870,7 @@ function vinylApp() {
          * nothing falls between them.  A length that would collapse the track or squeeze a neighbour
          * under MIN_TRACK_LENGTH is refused (typedBoundsProblem); one past the recording's end is
          * capped there, and the notice says so.  A plain "3.45" is refused too: it reads as 3.45 s
-         * but is usually meant as 3:45.
+         * but is usually meant as 3:45; so is "3.5" (3:05? 3:30? 3:50?), with no suggested fix.
          */
         setTrackLength(idx, text, input = null) {
             const track = this.detectedTracks[idx];
@@ -4883,7 +4884,7 @@ function vinylApp() {
             if (MINUTES_DOT_SECONDS_PATTERN.test(typedText)) {
                 const [minutes, seconds] = typedText.split('.');
                 showLength();
-                if (Number(seconds) < SECONDS_PER_MINUTE) {
+                if (seconds.length === 2 && Number(seconds) < SECONDS_PER_MINUTE) {
                     const suggestion = `${parseInt(minutes, 10)}:${seconds}`;
                     // The toast outlives the click: by then rows may have been deleted or the recording
                     // switched or locked, so the action finds its track again and re-checks the file
@@ -4903,7 +4904,7 @@ function vinylApp() {
                         },
                     });
                 } else {
-                    // "3.75" cannot be m:ss either: refuse without offering a "3:75" that would fail
+                    // "3.75" cannot be m:ss either, and "3.5" is ambiguous: refuse without offering a fix
                     this.notify('Type a length like 3:45 (minutes:seconds).', { type: 'warning', timeout: 4000 });
                 }
                 return false;
@@ -5837,15 +5838,14 @@ function vinylApp() {
             if (this.analyzing) return;
             track.ignored = !track.ignored;
 
+            const idx = this.detectedTracks.indexOf(track);
             if (this.waveformRegions) {
                 const region = this.waveformRegions.getRegions().find(r => r.id === `track-${track.number}`);
-                if (region) {
-                    const newColor = track.ignored
-                        ? IGNORED_TRACK_COLOR
-                        : this.getTrackColor(this.detectedTracks.indexOf(track));
-                    region.setOptions({ color: newColor, content: this.regionLabel(track) });
-                }
+                if (region) region.setOptions({ content: this.regionLabel(track) });
             }
+            // Colour: the track under the playhead keeps its emphasis (or loses it when ignored)
+            // right away instead of waiting for the playhead to change track
+            this.setRegionEmphasis(idx, idx === this.playheadIdx);
         },
 
         /**
@@ -6565,12 +6565,14 @@ function vinylApp() {
         },
 
         /**
-         * Single play/pause toggle bound to the real player state
+         * Single play/pause toggle, decided by the app's isPlaying (set by the player's events)
          */
         togglePlay() {
             if (!this.waveform) return;
             this.cancelAudition();
-            if (this.waveform.isPlaying()) {
+            // The app's own state, like the row buttons: a rejected play() can leave the media
+            // element reporting "playing" while nothing plays, and the next click must play
+            if (this.isPlaying) {
                 this.waveform.pause();
                 return;
             }
