@@ -35,7 +35,7 @@ const fixture = '<div style="a: b" :style="`x: ${items.find(i => i.n >= 2)}`" @c
 assert.deepStrictEqual(openingTagsOf(fixture + '<p>'), [fixture, '<p>']);
 assert.ok(openingTagsOf(fixture).filter(tag => /\sstyle="/.test(tag) && stringStyle(tag)).length === 1, 'a string :style on a tag containing => is caught');
 const objectForm = openingTags.filter(tag => /\sstyle="/.test(tag) && /\s:style="/.test(tag));
-assert.strictEqual(objectForm.length, 3, 'the Ignored button and both context menus use an object :style next to a static style');
+assert.strictEqual(objectForm.length, 2, 'both context menus use an object :style next to a static style');
 
 // ---- the header and a row are separate grids with the same shape: every column but one fixed ----
 const css = html.match(/\.track-grid\s*\{([^}]*)\}/)[1];
@@ -99,11 +99,14 @@ assert.ok(!/opacity-50/.test(rowGridTag), 'the row grid itself is not dimmed');
 const buttonsAt = rowMarkup.indexOf('flex gap-1.5 justify-end');
 assert.ok(buttonsAt > 0);
 const buttonCell = rowMarkup.slice(buttonsAt);
-const buttonCellWithoutDisabledStates = buttonCell.replace(/:class="\{[^"]*cursor-not-allowed[^"]*\}"/g, '');
+// (the Ignore button's own pressed fill, track-btn-on, is not dimming)
+const buttonCellWithoutDisabledStates = buttonCell.replace(/:class="\{[^"]*cursor-not-allowed[^"]*\}"/g, '')
+    .replace(`:class="{ 'track-btn-on': track.ignored }"`, '');
 assert.ok(!/track\.ignored \}/.test(buttonCellWithoutDisabledStates), 'no ignored-row dimming on or inside the button cell');
 assert.ok((rowMarkup.slice(0, buttonsAt).match(/'opacity-50': track\.ignored/g) || []).length >= 8, 'swatch, number, mapping, times, length, Discogs, delta, clicks and declick cells dim');
-// Un-ignore stays clearly emphasised: an object :style (a string one would wipe the static style)
-assert.ok(/:style="track\.ignored \? \{ backgroundColor: '#5E5E5A', color: '#FFFFFF' \} : \{\}"/.test(buttonCell), 'the Ignored button keeps a dark fill with white text');
+// Un-ignore stays clearly emphasised: .track-btn-on is a dark fill (#5E5E5A) with white text (6.9:1)
+assert.ok(buttonCell.includes(`:class="{ 'track-btn-on': track.ignored }"`), 'the Ignored button keeps a dark fill with white text');
+assert.ok(/\.track-btn-on \{ background-color: #5E5E5A; color: #FFFFFF; \}/.test(html), '.track-btn-on rule');
 
 // ---- the playing row's Pause stays enabled even when that row is ignored ----
 assert.ok(html.includes(':disabled="!playerReady || (track.ignored && !(isPlaying && playheadIdx === idx))"'),

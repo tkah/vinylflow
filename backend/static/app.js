@@ -17,6 +17,17 @@ const TRACK_COLORS = [
 const IGNORED_TRACK_COLOR = 'rgba(120, 120, 120, 0.15)';
 // Shortest track a drag / inline edit may produce (seconds)
 const MIN_TRACK_LENGTH = 1;
+// Tracklists fetched at once while the result cards fill in (the server rate-limits Discogs anyway)
+const RELEASE_DETAIL_CONCURRENCY = 2;
+// A side set "fits" the recording when its total length is within this fraction of the music length
+const SIDE_FIT_TOLERANCE = 0.15;
+// Candidates this close (as a fraction) to the best are ties; the full album / a whole disc wins them
+const SIDE_FIT_TIE = 0.01;
+// Cut-point audition (the row's start/end buttons) plays this far before and after the cut (seconds)
+const AUDITION_PADDING_S = 3;
+// Detected-minus-Discogs length: within DELTA_GOOD_S is good, within DELTA_WARN_S a warning, else bad (seconds)
+const DELTA_GOOD_S = 3;
+const DELTA_WARN_S = 10;
 // Cuts closer than this are "touching": the neighbour follows when a shared cut moves (seconds)
 const TOUCHING_CUTS_S = 0.05;
 // "3.45" typed as a length: seconds by our parser, but almost always meant as m:ss.
@@ -2623,7 +2634,7 @@ function vinylApp() {
          * soon as searchSeq moves on (new search or file switch).  Settled only
          * when no result is still pending: "Load more" can run beside the first page's loader.
          */
-        async loadAllReleaseDetails(seq, ids = this.searchResults.map(r => r.id), concurrency = 2) {
+        async loadAllReleaseDetails(seq, ids = this.searchResults.map(r => r.id), concurrency = RELEASE_DETAIL_CONCURRENCY) {
             let next = 0;
             const worker = async () => {
                 while (seq === this.searchSeq && next < ids.length) {
@@ -2911,7 +2922,7 @@ function vinylApp() {
             const fullSeconds = sumOf(groups.map(g => g.side));
             // suggestSides() has no candidates for single-sided releases.
             const suggestion = groups.length <= 1
-                ? { sides: groups.map(g => g.side), matched: fullSeconds !== null && Math.abs(fullSeconds - fileSeconds) / fileSeconds <= 0.15 }
+                ? { sides: groups.map(g => g.side), matched: fullSeconds !== null && Math.abs(fullSeconds - fileSeconds) / fileSeconds <= SIDE_FIT_TOLERANCE }
                 : this.suggestSides(release, fileSeconds, used);
 
             if (suggestion.matched) {
@@ -3008,9 +3019,9 @@ function vinylApp() {
                     .map(r => ({ ...r, diff: Math.abs(r.total - recordingSeconds) / recordingSeconds }));
                 if (scored.length) {
                     const bestDiff = Math.min(...scored.map(r => r.diff));
-                    if (bestDiff <= 0.15) {
+                    if (bestDiff <= SIDE_FIT_TOLERANCE) {
                         const near = scored
-                            .filter(r => r.diff <= bestDiff + 0.01)
+                            .filter(r => r.diff <= bestDiff + SIDE_FIT_TIE)
                             .sort((x, y) => x.rank - y.rank || x.diff - y.diff);
                         return { sides: near[0].sides, matched: true, reason: 'length' };
                     }
@@ -4759,12 +4770,16 @@ function vinylApp() {
 
         deltaBucket(delta) {
             if (delta === null || delta === undefined) return 'none';
-            const a = Math.abs(delta);
-            return a <= 3 ? 'good' : a <= 10 ? 'warn' : 'bad';
+            const magnitude = Math.abs(delta);
+            return magnitude <= DELTA_GOOD_S ? 'good' : magnitude <= DELTA_WARN_S ? 'warn' : 'bad';
         },
 
+        /**
+         * Delta text colours.  On the card background (#FAF9F6) the contrast is 5.1:1 for good,
+         * 5.4:1 for warn, 6.2:1 for bad and 6.2:1 for none; the sign and the number carry the meaning too.
+         */
         deltaColor(delta) {
-            return { good: '#10B981', warn: '#D98E00', bad: '#D94032', none: '#8A8A86' }[this.deltaBucket(delta)];
+            return { good: '#0B7A55', warn: '#8A5F00', bad: '#B3261E', none: '#5E5E5A' }[this.deltaBucket(delta)];
         },
 
         deltaText(delta) {
@@ -6799,8 +6814,8 @@ function vinylApp() {
             if (!track || !this.waveform) return;
             const total = this.waveform.getDuration() || Infinity;
             const point = which === 'end' ? track.end : track.start;
-            const from = Math.max(0, point - 3);
-            const to = Math.min(total, point + 3);
+            const from = Math.max(0, point - AUDITION_PADDING_S);
+            const to = Math.min(total, point + AUDITION_PADDING_S);
             this.cancelAudition();
             this.seekTo(from);
             this._auditionStop = to;

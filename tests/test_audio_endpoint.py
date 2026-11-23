@@ -104,3 +104,26 @@ def test_preview_with_explicit_range_needs_no_stored_boundary(tmp_path, monkeypa
         assert client.get(f"/api/preview/{sid}/5").status_code == 404
     finally:
         session_store.remove(sid)
+
+
+# ---- adopted from upstream ----
+
+def test_precise_aiff_stays_on_the_preview(tmp_path, monkeypatch):
+    """Browsers can't play AIFF, so ?precise=true must still serve the MP3 preview."""
+    import backend.api as api
+
+    monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path / "uploads")
+    source = tmp_path / "source.aiff"
+    source.write_bytes(b"FORM....AIFFfake")
+    sid = str(uuid.uuid4())
+    session_store.create(session_id=sid, source_audio=source, source_filename="rec.aiff",
+                         source_duration=60.0, source_size=source.stat().st_size)
+    preview = api.get_session_path(sid, "full.mp3")
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"ID3preview")
+    try:
+        response = client.get(f"/api/audio/{sid}?precise=true")
+        assert response.content == b"ID3preview"
+        assert response.headers["content-type"] == "audio/mpeg"
+    finally:
+        session_store.remove(sid)

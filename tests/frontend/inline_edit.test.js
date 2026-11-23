@@ -1,75 +1,151 @@
-const fs=require('fs');
-const src=fs.readFileSync(require('path').join(__dirname,'..','..','backend','static','app.js'),'utf8');
-const vinylApp=new Function(src+';return vinylApp;')();
-const assert=require('assert');
-const T=(p,d)=>({position:p,title:'t'+p,duration:d});
-const mk=()=>vinylApp();
-// album 2532s over A/B
-const album={id:1,tracks:[T('A1','20:00'),T('A2','1:10'),T('B1','21:00')]};          // 2530... A=1270 B=1260 all=2530
-const lp2={id:2,tracks:[T('A1','10:00'),T('B1','10:00'),T('C1','10:50'),T('D1','10:50')]}; // disc1=1200 disc2=1300 all=2500
-const single={id:3,tracks:[T('1','40:00')]};
-const big={id:4,tracks:[T('A1','30:00'),T('B1','25:12')]};                              // 3312
-const nolen={id:5,tracks:[T('A1',''),T('B1','')]};
-const a=mk(); a.currentFile={duration:2600,musicDuration:2551};
-let fit=a.cardFit(album);
-assert.strictEqual(fit.state,'fit');
-assert.strictEqual(a.fitText(fit),'Full album 42:10 · your music 42:31 ✓');
-a.currentFile={duration:1325};
-fit=a.cardFit(lp2); assert.strictEqual(a.fitText(fit),'Disc 2 (C/D) 21:40 · your file 22:05 ✓');
-a.currentFile={duration:1190,musicDuration:0};
-assert.strictEqual(a.fitText(a.cardFit(lp2)),'Disc 1 (A/B) 20:00 · your file 19:50 ✓');
-a.currentFile={duration:2400,musicDuration:2551}; // single side, full match
-assert.strictEqual(a.fitText(a.cardFit(single)),'Full album 40:00 · your music 42:31 ✓');
-assert.strictEqual(a.fitText(a.cardFit(big)),"Lengths don't fit this file (full album 55:12 vs music 42:31)");
-assert.strictEqual(a.cardFit(big).state,'nofit');
-assert.strictEqual(a.cardFit(nolen),null);
-assert.strictEqual(a.cardFit({id:9,tracks:null}),null);
-a.currentFile={duration:0}; assert.strictEqual(a.cardFit(album),null);
-a.currentFile={duration:2400}; assert.ok(a.fitText(a.cardFit(big)).includes('vs file 40:00'));
+// Hand edits of the cuts from the track table: inline Start/End fields, and the row's Discogs mapping
+// helpers (mapping state is customMapping: indices into selectedRelease.tracks).
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert');
+const src = fs.readFileSync(path.join(__dirname, '..', '..', 'backend', 'static', 'app.js'), 'utf8');
+const vinylApp = new Function(src + ';return vinylApp;')();
 
-// ordering + filter + best fit
-const b=mk(); b.currentFile={duration:2500,musicDuration:2500};
-const unloaded={id:6,tracks:null,detailStatus:'pending'};
-b.searchResults=[big,album,nolen,lp2,unloaded];
-assert.deepStrictEqual(b.filteredResults.map(r=>r.id),[4,1,5,2,6]);   // not settled: Discogs order
-assert.strictEqual(b.bestFitId,null);
-b.detailsSettled=true;
-assert.deepStrictEqual(b.filteredResults.map(r=>r.id),[1,2,4,5,6]);   // fits first, stable
-assert.strictEqual(b.bestFitId,2);                                    // 2500 exact vs 2530
-b.onlyWithLengths=true;
-assert.deepStrictEqual(b.filteredResults.map(r=>r.id),[1,2,4,6]);     // nolen hidden, unloaded kept
-b.detailsSettled=false;
-assert.deepStrictEqual(b.filteredResults.map(r=>r.id),[4,1,2,6]);
+const track = (number, start, end) => ({ number, start, end, duration: end - start, ignored: false, editing: false });
+function mkApp(tracks) {
+    const app = vinylApp();
+    app.detectedTracks = tracks;
+    app.toasts = []; app.notify = (message, options = {}) => { app.toasts.push({ message, ...options }); return app.toasts.length; };
+    app.waveformRegions = {
+        regions: [],
+        getRegions() { return this.regions; },
+    };
+    // One fake region per track, as addTrackRegions makes them; setOptions records what was pushed
+    app.waveformRegions.regions = tracks.map(t => {
+        const region = { id: 'track-' + t.number, start: t.start, end: t.end, pushed: 0, setOptions(o) { Object.assign(region, o); region.pushed++; } };
+        return region;
+    });
+    return app;
+}
+const ends = app => app.detectedTracks.map(t => [t.start, t.end]);
 
-// progressive loader
-(async()=>{
-  const c=mk();
-  c.searchResults=[1,2,3,4,5].map(id=>({id,tracks:null,detailStatus:'pending',opening:false}));
-  let active=0,maxActive=0,calls=[];
-  global.fetch=async url=>{
-    const id=+url.split('/').pop(); calls.push(id); active++; maxActive=Math.max(maxActive,active);
-    await new Promise(r=>setTimeout(r,10)); active--;
-    return {ok:id!==3,json:async()=>id===3?{detail:'boom'}:({id,tracks:[T('A1','3:00')],artist:'X',title:'Y'})};
-  };
-  c.searchSeq=1; await c.loadAllReleaseDetails(1);
-  assert.strictEqual(maxActive,2); assert.deepStrictEqual(calls,[1,2,3,4,5]);
-  assert.strictEqual(c.searchResults[0].tracks.length,1); assert.strictEqual(c.searchResults[0].detailStatus,'loaded');
-  assert.strictEqual(c.searchResults[2].detailStatus,'error'); assert.strictEqual(c.searchResults[2].tracks,null);
-  assert.strictEqual(c.detailsSettled,true);
+// ---- Start field: moves the cut, keeps the neighbours' gaps, marks the hand edit ----
+let app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+app.updateTrackStart(1, '104');
+// These cuts touch, so the previous end follows (a stretch in no file otherwise); a real gap
+// stays a gap, see touching_cuts.test.js.
+assert.deepStrictEqual(ends(app), [[10, 104], [104, 200]], 'touching cuts move together');
+assert.strictEqual(app.detectedTracks[1].duration, 96);
+assert.strictEqual(app.boundariesEdited, true);
+assert.strictEqual(app.waveformRegions.regions[1].start, 104, 'the region follows the field');
+app.updateTrackStart(1, '95');
+assert.deepStrictEqual(ends(app), [[10, 95], [95, 200]], 'overlapping the previous track pushes its end back');
+assert.strictEqual(app.waveformRegions.regions[0].end, 95);
 
-  // stops on seq change
-  const d=mk(); d.searchSeq=1; calls=[];
-  d.searchResults=[1,2,3,4,5,6].map(id=>({id,tracks:null,detailStatus:'pending'}));
-  const p=d.loadAllReleaseDetails(1);
-  await new Promise(r=>setTimeout(r,15)); d.searchSeq=2; d.searchResults=[];
-  await p;
-  assert.ok(calls.length<6,'calls '+calls.length); assert.strictEqual(d.detailsSettled,false);
+// ---- End field ----
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+app.updateTrackEnd(0, '120');
+assert.deepStrictEqual(ends(app), [[10, 120], [120, 200]], 'the next track starts where this one ends when they overlap');
+app.updateTrackEnd(0, '90');
+assert.deepStrictEqual(ends(app), [[10, 90], [90, 200]], 'touching cuts move together when shortening');
+// A real gap that already existed stays a gap
+app = mkApp([track(1, 10, 100), track(2, 105, 200)]);
+app.updateTrackEnd(0, '90');
+assert.deepStrictEqual(ends(app), [[10, 90], [105, 200]], 'shortening leaves an existing gap');
 
-  // click on unloaded: fetch then select; failure -> no select
-  const e=mk(); e.searchSeq=1; let sel=[]; e.selectRelease=r=>sel.push(r.id);
-  e.searchResults=[{id:7,tracks:null,opening:false},{id:3,tracks:null,opening:false}];
-  const pr=e.chooseResult(e.searchResults[0]); assert.strictEqual(e.searchResults[0].opening,true);
-  await pr; assert.deepStrictEqual(sel,[7]); assert.strictEqual(e.searchResults[0].opening,false);
-  await e.chooseResult(e.searchResults[1]); assert.deepStrictEqual(sel,[7]); assert.strictEqual(e.searchResults[1].detailStatus,'error');
-  console.log('slice2b ok');
-})().catch(e=>{console.error(e);process.exit(1)});
+// ---- limits: every track keeps MIN_TRACK_LENGTH (1 s); nonsense changes nothing ----
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+const before = JSON.stringify(app.detectedTracks);
+app.updateTrackStart(0, 'abc'); app.updateTrackEnd(0, '-5'); app.updateTrackStart(0, '');
+assert.strictEqual(JSON.stringify(app.detectedTracks), before);
+assert.strictEqual(app.boundariesEdited, false, 'no edit, no flag');
+// A typo must not collapse a track: an end at or before the start (or a start at or after the end) is
+// refused with a warning, the field shows the current value again, and nothing moves.
+const snapshot = () => JSON.stringify([app.detectedTracks, app.boundariesEdited]);
+const refused = (label, run, pattern, expectedFieldValue) => {
+    const input = { value: 'typed' };
+    const state = snapshot(); const toastsBefore = app.toasts.length;
+    run(input);
+    assert.strictEqual(snapshot(), state, label + ': nothing changes');
+    assert.strictEqual(app.toasts.length, toastsBefore + 1, label + ': one toast');
+    assert.strictEqual(app.toasts.at(-1).type, 'warning', label);
+    assert.match(app.toasts.at(-1).message, pattern, label);
+    assert.strictEqual(String(input.value), String(expectedFieldValue), label + ': field reset');
+};
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+refused('End 5 on a track starting at 10', input => app.updateTrackEnd(0, '5', input), /after (its|the) start/i, 100);
+refused('End equal to start', input => app.updateTrackEnd(0, '10', input), /after (its|the) start/i, 100);
+refused('End 10 on track 2 (starts at 100)', input => app.updateTrackEnd(1, '10', input), /after (its|the) start/i, 200);
+refused('Start after the end', input => app.updateTrackStart(0, '150', input), /before (its|the) end/i, 10);
+refused('Start equal to the end', input => app.updateTrackStart(0, '100', input), /before (its|the) end/i, 10);
+refused('End that leaves the next track under a second', input => app.updateTrackEnd(0, '199.5', input), /track 2/i, 100);
+refused('Start that leaves the previous track under a second', input => app.updateTrackStart(1, '10.5', input), /track 1/i, 100);
+// accepted edits also write the stored value back into the field (nothing typed stays on screen)
+let input = { value: '120' };
+app.updateTrackEnd(0, '120', input);
+assert.strictEqual(String(input.value), '120');
+// not a track / nothing typed: no change, no flag, no toast
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+app.updateTrackStart(7, '5'); app.updateTrackEnd(7, '5');
+assert.strictEqual(app.boundariesEdited, false);
+assert.strictEqual(app.toasts.length, 0);
+assert.deepStrictEqual(ends(app), [[10, 100], [100, 200]]);
+
+// ---- the end is capped at the recording's end (Start/End/Length/region updates share applyTrackBounds) ----
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]); app.playDuration = 300;
+input = { value: '99999' };
+app.updateTrackEnd(1, '99999', input);
+assert.strictEqual(app.detectedTracks[1].end, 300, 'typed End past the recording');
+assert.strictEqual(app.detectedTracks[1].duration, 200);
+assert.strictEqual(String(input.value), '300', 'the field shows the capped value');
+app.waveformRegions.regions[1].end = 450; app.updateTrackFromRegion(app.waveformRegions.regions[1]);
+assert.strictEqual(app.detectedTracks[1].end, 300, 'a region update is capped too');
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]); app.currentFile = { duration: 250 };   // no waveform duration yet
+app.updateTrackEnd(1, '99999');
+assert.strictEqual(app.detectedTracks[1].end, 250, 'falls back to the file duration');
+
+// ---- a region dragged in the waveform goes through the same rules; an echo is no edit ----
+app = mkApp([track(1, 10, 100), track(2, 100, 200)]);
+const region = app.waveformRegions.regions[0];
+app.updateTrackFromRegion(region);
+assert.strictEqual(app.boundariesEdited, false, 'unchanged region (colour refresh) is not a hand edit');
+region.end = 150; app.updateTrackFromRegion(region);
+assert.strictEqual(app.boundariesEdited, true);
+assert.deepStrictEqual(ends(app), [[10, 150], [150, 200]]);
+app.updateTrackFromRegion({ id: 'expected-1', start: 5, end: 5 });
+assert.deepStrictEqual(ends(app), [[10, 150], [150, 200]], 'ghost markers are not tracks');
+assert.strictEqual(app.detectedTracks[0].editing, false, 'a drag no longer opens the Adjust fields');
+
+// ---- the Discogs mapping of a row ----
+app = vinylApp();
+app.detectedTracks = [track(1, 0, 100), track(2, 100, 230), track(3, 230, 300)];
+assert.strictEqual(app.mappedTrack(0), null, 'no release: nothing to map');
+assert.strictEqual(app.discogsLength(0), null);
+assert.strictEqual(app.trackDelta(app.detectedTracks[0], 0), null);
+assert.strictEqual(app.deltaText(null), '—');
+app.selectedRelease = { id: 1, tracks: [
+    { position: 'A1', title: 'One', duration: '1:40' },
+    { position: 'A2', title: 'Two', duration: '2:00' },
+    { position: 'B1', title: 'Three', duration: '' },
+] };
+app.customMapping = [2, 1, '0'];   // a number or its string (a <select> value): both are indices
+assert.strictEqual(app.mappedTrack(0).position, 'B1');
+assert.strictEqual(app.mappedTrack(2).position, 'A1');
+assert.strictEqual(app.trackOptionLabel(app.selectedRelease.tracks[1]), 'A2 · Two');   // fork: a middle dot
+assert.strictEqual(app.discogsLength(0), null, 'a release track without a length');
+assert.strictEqual(app.discogsLength(1), 120);
+assert.strictEqual(app.trackDelta(app.detectedTracks[1], 1), 10);
+assert.strictEqual(app.deltaText(10), '+10s');
+assert.strictEqual(app.deltaText(-2.6), '−3s');
+assert.strictEqual(app.deltaColor(2), '#0B7A55');
+assert.strictEqual(app.deltaColor(-8), '#8A5F00');
+assert.strictEqual(app.deltaColor(30), '#B3261E');
+assert.strictEqual(app.deltaColor(null), '#5E5E5A');
+assert.strictEqual(app.mappedTrack(9), null);
+assert.strictEqual(app.mappedTrack(-1), null);
+
+app.trackMappingReversed = true;
+app.setMapping(0, '1');
+assert.deepStrictEqual(app.customMapping, [1, 1, '0']);
+assert.strictEqual(app.trackMappingReversed, false, 'a hand mapping ends "reversed"');
+app.analyzing = true; app.trackMappingReversed = true;
+app.setMapping(0, '2');
+assert.deepStrictEqual(app.customMapping, [1, 1, '0'], 'refused while detecting (a running detection replaces the mapping)');
+assert.strictEqual(app.trackMappingReversed, true);
+
+console.log('inline_edit ok');
