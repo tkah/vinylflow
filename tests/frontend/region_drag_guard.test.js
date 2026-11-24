@@ -41,8 +41,17 @@ function setup() {
     return { app, guard, region, fire, listeners, syntheticUps };
 }
 
-// Pointer released outside the window: first move with no button ends the drag exactly once
+// Every document listener is a capture-phase one: it must see the events before the plugin (and anything
+// that stops propagation) does, or a lost release would go unnoticed
 let t = setup();
+for (const type of ['pointermove', 'pointerup', 'pointercancel']) {
+    const registered = t.listeners.filter(l => l.type === type);
+    assert.ok(registered.length > 0, type + ' is listened for');
+    assert.ok(registered.every(l => l.capture === true), type + ' listener is capture-phase');
+}
+
+// Pointer released outside the window: first move with no button ends the drag exactly once
+t = setup();
 let el = t.region();
 assert.strictEqual(el.pointerdown.capture, true, 'runs before the plugin and handle listeners');
 el.pointerdown.fn({ button: 0, clientX: 1, clientY: 2 });

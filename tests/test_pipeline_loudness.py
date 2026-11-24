@@ -137,12 +137,12 @@ def test_album_gain_and_replaygain_flac(tmp_path, source_wav, ffmpeg_spy):
     # One identical volume filter on every extraction
     extract_afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
     assert len(extract_afs) == 3
-    assert len(set(extract_afs)) == 1 and extract_afs[0].startswith("volume=")
+    assert len(set(extract_afs)) == 1 and extract_afs[0].startswith("aformat=sample_fmts=dblp,volume=")
     # 16-bit source + "source" setting: processed audio is dithered down.
     assert extract_afs[0].endswith(",aresample=osf=s16:dither_method=triangular")
     extract_afs = [af.split(",aresample=")[0] for af in extract_afs]
     assert all("loudnorm" not in c for c in map(" ".join, ffmpeg_spy))
-    applied = float(extract_afs[0][len("volume="):-2])
+    applied = float(extract_afs[0][len("aformat=sample_fmts=dblp,volume="):-2])
 
     msgs = [e.message for e in events]
     assert any(m.startswith("Album gain ") for m in msgs)
@@ -193,7 +193,7 @@ def test_restore_without_album_gain_has_no_volume_filter(tmp_path, source_wav, f
                  rumble=True, declick="light")
     extract_afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
     assert extract_afs == [
-        "highpass=f=15,adeclick=t=2.5:b=3:w=30,aresample=osf=s16:dither_method=triangular"
+        "aformat=sample_fmts=dblp,highpass=f=15,adeclick=t=2.5:b=3:w=30,aresample=osf=s16:dither_method=triangular"
     ] * 3
 
 
@@ -223,7 +223,7 @@ def test_pipeline_uses_new_rumble_declick_fields(tmp_path, source_wav, ffmpeg_sp
                  rumble=True, declick=declick)
     extract_afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
     assert extract_afs == [
-        f"highpass=f=15,{DECLICK_PRESETS[declick]},aresample=osf=s16:dither_method=triangular"
+        f"aformat=sample_fmts=dblp,highpass=f=15,{DECLICK_PRESETS[declick]},aresample=osf=s16:dither_method=triangular"
     ] * 3
 
 
@@ -236,4 +236,4 @@ def test_pipeline_declick_only_and_album_gain_measure_uses_same_chain(tmp_path, 
     assert measure and "adeclick=t=2.5:b=3:w=30" in measure[0] and "highpass" not in measure[0]
     assert "aselect" not in measure[0] and measure[0].count("atrim=") == 3
     extract_afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
-    assert all(a.startswith("adeclick=t=2.5:b=3:w=30,volume=") for a in extract_afs)
+    assert all(a.startswith("aformat=sample_fmts=dblp,adeclick=t=2.5:b=3:w=30,volume=") for a in extract_afs)

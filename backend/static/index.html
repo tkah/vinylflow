@@ -196,16 +196,20 @@
             overflow-y: hidden;
         }
 
-        /* Waveform scrollbar (shown when zoomed in) */
+        /* Waveform scrollbar (shown when zoomed in). Thumb contrast on the track: 4.25:1 (WCAG 1.4.11 asks 3:1) */
         .wave-scrollbar {
             position: relative; height: 14px; margin-top: 4px;
             background-color: #E7E5E0; border-radius: 7px; cursor: pointer; touch-action: none;
         }
         .wave-scrollbar-thumb {
-            position: absolute; top: 2px; bottom: 2px; min-width: 24px;
-            background-color: #8A8A86; border-radius: 5px; cursor: grab;
+            position: absolute; top: 2px; bottom: 2px;
+            /* Same geometry as waveThumbGeometry() in app.js (24 = WAVE_THUMB_MIN_PX): the thumb is at
+               least 24px wide and travels the bar's width minus its own, so it never sticks out */
+            width: max(24px, calc(var(--thumb-span, 1) * 100%));
+            left: calc((100% - max(24px, calc(var(--thumb-span, 1) * 100%))) * var(--thumb-position, 0));
+            background-color: #6B6B67; border-radius: 5px; cursor: grab;
         }
-        .wave-scrollbar-thumb:hover { background-color: #5E5E5A; }
+        .wave-scrollbar-thumb:hover { background-color: #4F4F4B; }
         .wave-scrollbar.dragging .wave-scrollbar-thumb { background-color: #3D3D3D; cursor: grabbing; }
 
         /* Larger waveform on desktop screens */
@@ -1297,10 +1301,10 @@
                 </div>
             </div>
             <!-- Always-visible scrollbar for a zoomed waveform (WaveSurfer's own one is hidden:
-                 on macOS it only shows while scrolling). Drag the thumb or click to jump. -->
-            <div x-show="waveView.end - waveView.start < 0.999" x-cloak class="wave-scrollbar" data-testid="wave-scrollbar"
+                 on macOS it only shows while scrolling). Drag the thumb or press the track to jump. -->
+            <div x-show="waveScrollable" x-cloak class="wave-scrollbar" data-testid="wave-scrollbar" aria-hidden="true"
                  @pointerdown="waveScrollbarDown($event)" title="Drag to move through the recording">
-                <div class="wave-scrollbar-thumb" :style="`left: ${waveView.start * 100}%; width: ${Math.max(1, (waveView.end - waveView.start) * 100)}%;`"></div>
+                <div class="wave-scrollbar-thumb" :style="waveThumbStyle()"></div>
             </div>
             <div class="mb-6"></div>
             <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -1312,7 +1316,7 @@
                 </div>
                 <p x-show="playerNotice" x-cloak class="mb-2 text-sm text-primary" x-text="playerNotice"></p>
                 <p x-show="playerInfo" x-cloak class="mb-2 text-xs text-muted" x-text="playerInfo"></p>
-                <p x-show="!fallbackAudioUrl" class="text-sm text-muted">💡 Tip: Drag the colored regions to adjust track boundaries, or right-click to add splits. Zoom with ⌘ + scroll wheel (Ctrl on Windows) or by pinching on a trackpad.</p>
+                <p x-show="!fallbackAudioUrl" class="text-sm text-muted">💡 Tip: Drag the colored regions to adjust track boundaries, or right-click to add splits. Zoom with ⌘ + scroll wheel (Ctrl on Windows and Linux) or by pinching on a trackpad.</p>
                 <p x-show="clickLegendVisible()" x-cloak class="mt-1 text-xs text-muted flex items-center gap-2" data-testid="click-legend">
                     <span class="inline-block w-3 h-1.5" style="background-color: rgba(217, 64, 50, 0.9);"></span>
                     <span x-text="clickLegendText()"></span>

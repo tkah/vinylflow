@@ -474,6 +474,28 @@ const lastToast = app => app.toasts[app.toasts.length - 1];
     assert.strictEqual(app.trackMappingReversed, true);
     assert.strictEqual(app.trackCountMismatch, mismatchBefore);
 
+    // A mapping change made AFTER the borrow is never overwritten by the pre-borrow mapping: when Undo
+    // does change the sides, the mapping follows them the usual way (reset to the targets) instead
+    for (const [name, edit] of Object.entries({
+        'a row\'s Discogs dropdown': a => { a.customMapping[0] = 2; a.markEdited(); },
+        'the reverse button': a => a.reverseMapping(),
+    })) {
+        app = pickLp();
+        app.detectedTracks = eightTracks();
+        app.resetMappingToTargets();
+        app.reverseMapping();
+        lpDonors(app);
+        app.applyDonor(lpDonor());
+        edit(app);
+        const editedMapping = [...app.customMapping];
+        clickUndo(app);
+        assert.deepStrictEqual([...app.selectedSides], ['A', 'B'], name + ': the sides still come back');
+        assert.deepStrictEqual([...app.customMapping], [0, 1, 2, 3, 4, 5, 6, 7], name + ': reset to the restored sides');
+        assert.strictEqual(app.trackMappingReversed, false, name);
+        assert.notDeepStrictEqual([...app.customMapping], [7, 6, 5, 4, 3, 2, 1, 0], name + ': not the pre-borrow mapping');
+        assert.notDeepStrictEqual([...app.customMapping], editedMapping, name);
+    }
+
     // Switching files and back installs a COPY of the release and of detectedTracks.  The fork's Undo
     // already refuses by release identity then (RELEASE_CHANGED_NOTICE), so neither the sides nor the saved
     // mapping are put back onto objects they were not made for

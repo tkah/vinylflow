@@ -64,16 +64,16 @@ def test_filters_none_when_empty():
 
 
 def test_filters_rumble_and_light_declick():
-    assert build_export_filters(True, "light", None) == "highpass=f=15,adeclick=t=2.5:b=3:w=30"
+    assert build_export_filters(True, "light", None) == "aformat=sample_fmts=dblp,highpass=f=15,adeclick=t=2.5:b=3:w=30"
 
 
 def test_filters_gain_only():
-    assert build_export_filters(False, "off", 3.2) == "volume=3.200dB"
-    assert build_export_filters(False, "off", -4.5) == "volume=-4.500dB"
+    assert build_export_filters(False, "off", 3.2) == "aformat=sample_fmts=dblp,volume=3.200dB"
+    assert build_export_filters(False, "off", -4.5) == "aformat=sample_fmts=dblp,volume=-4.500dB"
 
 
 def test_filters_restore_then_gain():
-    assert build_export_filters(True, "light", 3.2) == "highpass=f=15,adeclick=t=2.5:b=3:w=30,volume=3.200dB"
+    assert build_export_filters(True, "light", 3.2) == "aformat=sample_fmts=dblp,highpass=f=15,adeclick=t=2.5:b=3:w=30,volume=3.200dB"
 
 
 def test_filters_zero_gain_still_emitted_and_no_loudnorm():

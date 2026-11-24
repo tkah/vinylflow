@@ -130,7 +130,10 @@ def test_zero_phase_flag_only_changes_the_hum_part():
     plain = build_export_filters(**kw)
     zp = build_export_filters(**kw, zero_phase_hum=True)
     assert plain != zp and zp.count("areverse") == 2 and "areverse" not in plain
-    assert plain.replace(hum_filter(60), "@") == zp.replace(hum_filter(60, True), "@")
+    # inside the export chain the hum part has no aformat of its own: the chain starts with one
+    bare = lambda chain: chain.removeprefix("aformat=sample_fmts=dblp,")
+    assert plain.replace(bare(hum_filter(60)), "@") == zp.replace(bare(hum_filter(60, True)), "@")
+    assert plain.count("aformat=") == zp.count("aformat=") == 1
     assert build_export_filters(False, hum=0, zero_phase_hum=True) is None
 
 

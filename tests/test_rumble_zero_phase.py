@@ -72,9 +72,9 @@ def _gain_db(chain, f):
 
 
 def test_export_and_processed_keep_the_normal_filter():
-    assert build_export_filters(True) == RUMBLE_FILTER
+    assert build_export_filters(True) == f"aformat=sample_fmts=dblp,{RUMBLE_FILTER}"
     assert "areverse" not in build_export_filters(True, "light", 1.0, hum=60)
-    assert build_export_filters(True, zero_phase_rumble=True) == RUMBLE_FILTER_ZERO_PHASE
+    assert build_export_filters(True, zero_phase_rumble=True) == RUMBLE_FILTER_ZERO_PHASE   # already starts with aformat
     assert RUMBLE_FILTER_ZERO_PHASE.count("areverse") == 2
 
 
