@@ -45,7 +45,7 @@ Turn your vinyl recordings into perfectly tagged, organized digital files in min
 - **One track table and one player:** mapping, lengths and differences in one place; type a length
   (from a streaming service, say) to set where a track ends; dashed guides on the waveform show where
   Discogs expects each break; Play/Pause, cut-point auditions and a detailed waveform that plays the
-  original WAV for precise editing. Zoom with ⌘ + scroll or a trackpad pinch, scroll with an
+  original WAV for precise editing. Zoom with ⌘ + scroll (Ctrl on Windows and Linux) or a trackpad pinch, scroll with an
   always-visible scrollbar, and drag a track while the view follows its leading edge. Manual edits
   are protected with Snap to Discogs + Undo.
 

@@ -50,5 +50,15 @@ assert.strictEqual(t.view.scrollLeft, wide.r.end * 100 - (1000 - 150));
 const still = t.region('still', 0, 50); still.press();
 const before = t.view.scrollLeft; t.regions.adjustScroll(still.r);
 assert.strictEqual(t.view.scrollLeft, before);
+// Drag state does not outlive the drag: after region-updated, a call that has no pointerdown behind it
+// (nothing says which way the region is going) must not reuse the finished drag's direction
+t = setup();
+const finishedDrag = t.region('finished', 30, 90);
+finishedDrag.press();
+finishedDrag.r.start -= 1; finishedDrag.r.end -= 1; t.regions.adjustScroll(finishedDrag.r);   // dir = left
+t.handlers['region-updated'](finishedDrag.r);
+t.view.scrollLeft = 4000;
+finishedDrag.r.start += 2; finishedDrag.r.end += 2; t.regions.adjustScroll(finishedDrag.r);
+assert.strictEqual(t.view.scrollLeft, 4000, 'a finished drag leaves nothing behind');
 vinylApp().tameRegionDragScroll({ getWrapper: () => null }, {});   // plugin without adjustScroll: untouched
 console.log('region drag scroll ok');

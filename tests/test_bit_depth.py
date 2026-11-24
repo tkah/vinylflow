@@ -3,6 +3,7 @@
 import json
 import subprocess
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from mutagen.aiff import AIFF
@@ -69,6 +70,16 @@ def test_dither_only_with_processing():
     # declick alone or rumble alone also counts as processing
     assert "dither" in build_export_filters(False, "strong", None, dither_to_16=True)
     assert "dither" in build_export_filters(True, "off", None, dither_to_16=True)
+    # the chain starts in double precision so every filter runs in doubles; rumble alone included
+    assert build_export_filters(True, "off", None) == "aformat=sample_fmts=dblp,highpass=f=15"
+    assert build_export_filters(False, "light", None) == "aformat=sample_fmts=dblp,adeclick=t=2.5:b=3:w=30"
+    assert build_export_filters(True, "medium", None, dither_to_16=True) == (
+        "aformat=sample_fmts=dblp,highpass=f=15,adeclick=t=1.8:b=3:w=30,"
+        "aresample=osf=s16:dither_method=triangular"
+    )
+    # one aformat only, even where the hum notch and the zero-phase rumble carry their own
+    for chain in (build_export_filters(True, "off", None, hum=50), build_export_filters(True, "off", None, hum=60, zero_phase_hum=True, zero_phase_rumble=True)):
+        assert chain.count("aformat=sample_fmts=dblp") == 1 and chain.startswith("aformat=sample_fmts=dblp,")
 
 
 # --- settings ---------------------------------------------------------------
@@ -249,3 +260,45 @@ def test_recovered_export_uses_its_saved_depth(tmp_config, tmp_path, monkeypatch
     invalid = client.post('/api/process', json={
         'file_id': 'depth-recovery', 'release_id': 7, 'track_mapping': [], 'bit_depth': '16'})
     assert invalid.status_code == 400
+
+
+def _decode_s32(path, start=None, duration=None):
+    args = ["-ss", str(start), "-t", str(duration)] if start is not None else []
+    args += ["-v", "error", "-i", str(path), "-f", "s32le", "-ac", "2", "pipe:1"]
+    out = run_ffmpeg(args, text=False, capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype="<i4")
+
+
+def test_rumble_only_16_bit_export_is_really_dithered(tmp_path):
+    """highpass accepts s16p: without the leading aformat a rumble-only chain stays in 16-bit
+    integers and the dither is a plain repack (byte-identical output).  The reference is the
+    export's own chain without the dither (double-precision highpass, plain rounding to s16)."""
+    src = make_audio(tmp_path / "s16.wav", "pcm_s16le", seconds=5)
+    out = tmp_path / "o.flac"
+    assert AudioProcessor().extract_track(
+        src, Track(number=1, start=1.0, end=3.0), out, "flac", rumble=True,
+        bit_depth=target_bit_depth("source", 16),
+    )
+    undithered = tmp_path / "plain.flac"
+    run_ffmpeg(["-y", "-i", str(src), "-af", build_export_filters(True, "off", None), "-c:a", "flac",
+                "-sample_fmt", "s16", str(undithered)], capture_output=True, check=True)
+    # Same filter state from sample 0 (the export reads 1 s of pre-roll), so the interiors line up
+    exported = _decode_s32(out).astype(np.int64)
+    reference = _decode_s32(undithered, 1.0, 2.0).astype(np.int64)
+    count = min(len(exported), len(reference))
+    lsb_diff = np.abs(exported[:count] - reference[:count]) // 65536   # one 16-bit step in s32 words
+    assert lsb_diff.any(), "the export equals the undithered chain: no dither was applied"
+    assert lsb_diff.max() <= 2, "dither moves a sample by a step or two at most"
+
+
+def test_rumble_only_16_bit_source_at_24_uses_the_low_bits(tmp_path):
+    """At the 24-bit setting a rumble-only export must not be a 16-bit signal padded with zeros."""
+    src = make_audio(tmp_path / "s16.wav", "pcm_s16le")
+    out = export(src, tmp_path / "o.flac", "flac", 16, setting="24")  # unprocessed: low bits are zero
+    assert not np.any((_decode_s32(out) >> 8) & 0xFF)
+    out = tmp_path / "r.flac"
+    assert AudioProcessor().extract_track(
+        src, Track(number=1, start=1.0, end=3.0), out, "flac", rumble=True,
+        bit_depth=target_bit_depth("24", 16),
+    )
+    assert np.any((_decode_s32(out) >> 8) & 0xFF), "the low 8 bits of the 24-bit output are all zero"

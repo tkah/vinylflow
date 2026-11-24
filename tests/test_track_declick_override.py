@@ -51,9 +51,10 @@ def test_per_track_override_gives_different_af_chains(tmp_path, source_wav, ffmp
     run_with_overrides(tmp_path, source_wav, [None, "strong", "off"], panel="light")
     afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
     dither = "aresample=osf=s16:dither_method=triangular"
+    DBLP = "aformat=sample_fmts=dblp,"
     assert afs == [
-        f"{DECLICK_PRESETS['light']},{dither}",    # absent -> panel setting
-        f"{DECLICK_PRESETS['strong']},{dither}",   # override
+        f"{DBLP}{DECLICK_PRESETS['light']},{dither}",    # absent -> panel setting
+        f"{DBLP}{DECLICK_PRESETS['strong']},{dither}",   # override
         "",                                         # explicit off: no filters at all
     ]
 

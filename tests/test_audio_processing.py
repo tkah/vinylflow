@@ -44,6 +44,8 @@ COMBOS = (
 @pytest.mark.parametrize("rumble,declick,gain,dither", COMBOS)
 def test_every_combination_orders_rumble_declick_volume_dither(rumble, declick, gain, dither):
     expected = []
+    if rumble or declick != "off" or gain is not None:
+        expected.append("aformat=sample_fmts=dblp")   # first: every filter runs in doubles
     if rumble:
         expected.append("highpass=f=15")
     if declick != "off":

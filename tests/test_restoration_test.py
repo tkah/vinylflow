@@ -136,7 +136,7 @@ def test_each_declick_strength_renders_its_own_chain(sid):
 def test_declick_only_and_rumble_only_are_valid(sid):
     assert _post(sid, rumble=False, declick="medium").status_code == 200
     r = _post(sid, rumble=True, declick="off")
-    assert r.status_code == 200 and r.json()["chain"] == "highpass=f=15"
+    assert r.status_code == 200 and r.json()["chain"] == "aformat=sample_fmts=dblp,highpass=f=15"
 
 
 def test_invalid_declick_is_400(sid):

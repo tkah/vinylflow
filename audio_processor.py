@@ -159,6 +159,11 @@ def target_bit_depth(setting: str, source_depth: Optional[int]) -> int:
 # highpass=f=15: removes inaudible turntable motor rumble (below 15 Hz) without touching bass.
 RUMBLE_FILTER = "highpass=f=15"
 
+# Processed audio runs in double precision (planar; ``volume`` uses float), so no filter rounds to 16 bits.  The export
+# chain starts with it (``split_export_filters``); the zero-phase and hum chains carry it too so
+# they are also correct standalone, and it is stripped there when they join the export chain.
+PROCESSING_FORMAT = "aformat=sample_fmts=dblp"
+
 # Zero-phase form for the A/B "Removed" render only (a plain high-pass's phase shift leaks a
 # "ghost" of the music into original - processed: ~25 % of a 60 Hz line).  Forward + reverse
 # (``areverse``) squares the magnitude, so the pass must be the "square root" of the export
@@ -167,7 +172,7 @@ RUMBLE_FILTER = "highpass=f=15"
 # 5-200 Hz is within 0.9 dB everywhere (tests/test_rumble_zero_phase.py).  Chunked like the hum.
 RUMBLE_ZERO_PHASE_PASS = "highpass=f=7.5:width_type=q:w=0.515"
 RUMBLE_FILTER_ZERO_PHASE = (
-    f"aformat=sample_fmts=dblp,{RUMBLE_ZERO_PHASE_PASS},areverse,{RUMBLE_ZERO_PHASE_PASS},areverse"
+    f"{PROCESSING_FORMAT},{RUMBLE_ZERO_PHASE_PASS},areverse,{RUMBLE_ZERO_PHASE_PASS},areverse"
 )
 
 # Click & pop removal strengths -> adeclick settings. Chosen by measurement
@@ -245,7 +250,7 @@ def hum_filter(
     notches = ",".join(
         f"bandreject=f={freq * k}:width_type=q:w={q:g}" for k in range(1, harmonics + 1)
     )
-    chain = f"aformat=sample_fmts=dblp,{notches}"
+    chain = f"{PROCESSING_FORMAT},{notches}"
     if zero_phase:
         chain += f",areverse,{notches},areverse"
     return chain
@@ -333,17 +338,20 @@ def split_export_filters(
     zero_phase_rumble: bool = False,
 ) -> Optional[Tuple[str, Optional[str]]]:
     """``(main_chain, dither)`` pieces of the export chain, or None when there is
-    no processing.  ``main_chain`` is rumble -> hum notch -> declick -> hiss
-    reduction -> volume; ``dither`` is the trailing 16-bit conversion (None
+    no processing.  ``main_chain`` is ``aformat=dblp`` -> rumble -> hum notch ->
+    declick -> hiss reduction -> volume; ``dither`` is the trailing 16-bit conversion (None
     unless ``dither_to_16``).  Kept apart so padded cuts can trim between the two.
 
     ``hum`` is the mains frequency (50/60) or 0/None for off; ``hiss`` is
     off|light|medium|strong with an optional per-file ``noise`` profile.
     ``zero_phase_hum`` swaps in the buffered forward-backward notch (chunked "Removed"
     renders only), as does ``zero_phase_rumble`` for the rumble high-pass."""
-    filters = [RUMBLE_FILTER_ZERO_PHASE if zero_phase_rumble else RUMBLE_FILTER] if rumble else []
+    def without_format(chain: str) -> str:
+        return chain.removeprefix(PROCESSING_FORMAT + ",")   # the chain gets one, up front
+
+    filters = [without_format(RUMBLE_FILTER_ZERO_PHASE if zero_phase_rumble else RUMBLE_FILTER)] if rumble else []
     if hum:
-        filters.append(hum_filter(hum, zero_phase_hum))
+        filters.append(without_format(hum_filter(hum, zero_phase_hum)))
     if declick and declick != "off":
         if declick not in DECLICK_PRESETS:
             raise ValueError(f"unknown declick strength: {declick!r}")
@@ -354,6 +362,10 @@ def split_export_filters(
         filters.append(f"volume={gain_db:.3f}dB")
     if not filters:
         return None
+    # First, so no filter runs in 16-bit integers (``volume`` converts to float itself): ``highpass`` accepts s16p, and a rumble-only chain would
+    # otherwise stay in 16-bit integers (measured: byte-identical with and without the dither, and the
+    # low 8 bits of a 24-bit export empty).  Unfiltered cuts get no chain at all, so stay bit-exact.
+    filters.insert(0, PROCESSING_FORMAT)
     return ",".join(filters), (DITHER_TO_16 if dither_to_16 else None)
 
 
