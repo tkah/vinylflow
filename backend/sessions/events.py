@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +52,9 @@ class OutputSpec:
     # Title split (index) track parts "Work: Movement"; False = the bare part title
     # (WORK/TIT1 tags are written either way).
     prefix_part_titles: bool = True
+    # Positions of the index (umbrella) tracks the user split into parts, sorted: the client says so,
+    # the job's own positions cannot (a side exported alone still numbers after a split work elsewhere).
+    split_works: tuple[str, ...] = ()
     # Look up the album's Wikipedia lead paragraph for the Comment tag. Off on the spec so
     # callers that build one directly never touch the network; api._output_spec resolves the setting.
     album_description: bool = False
@@ -91,3 +95,8 @@ class ProcessingRun:
     final_fraction: float = 0.0
     message: str = ""
     error: Optional[str] = None
+    # Every distinct ``Warning:`` progress message of the run, in order: the live message is replaced
+    # by the next step within moments, so the run keeps them for the client to show on completion.
+    warnings: list[str] = field(default_factory=list)
+    # Identifies this run: a client tab that did not start it dedupes its warning toasts per run, not per file.
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)

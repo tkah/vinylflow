@@ -1,22 +1,27 @@
-// Exact release by Discogs link/number: the release is selected and tracks are placed.
-import { launch } from './bidi.mjs';
-const OUT = process.argv[2];
-const b = await launch(`${OUT}/profile`);
-const A = `const a = Alpine.$data(document.querySelector('[x-data]'));`;
-const state = () => b.eval(`${A} return JSON.stringify({ release: a.selectedRelease?.title || null, tracks: a.detectedTracks.length,
+// "Know the exact pressing?": a master link is explained and selects nothing; a release link
+// selects that release and places its 3 tracks.
+import { launch, outputDir, expect } from './bidi.mjs';
+import { APP, waitFor, importAll, problems } from './app.mjs';
+const OUT = outputDir();
+let b;
+const state = () => b.eval(`${APP} return JSON.stringify({ release: a.selectedRelease?.title || null, tracks: a.detectedTracks.length,
   regions: a.waveformRegions ? a.waveformRegions.getRegions().filter(r => String(r.id).startsWith('track-')).length : 0,
-  notice: a.releaseIdNotice, analyzing: a.analyzing, loading: a.waveformLoading });`);
+  notice: a.releaseIdNotice, analyzing: a.analyzing, loading: a.waveformLoading, file: a.currentFileId });`);
 try {
-  await b.goto('http://127.0.0.1:8765/'); await b.sleep(1500);
-  await b.eval(`${A} a.importTab='folder'; await a.loadImportList(); a.importSelected=a.importInfo.files.map(f=>f.name); await a.importSelectedFiles(); return '1';`);
-  await b.sleep(1500);
-  await b.eval(`${A} a.releaseIdInput = 'https://www.discogs.com/master/99'; await a.openReleaseById(); return '1';`);
-  await b.sleep(400); console.log('master link ->', JSON.stringify(await state()));
+  b = await launch(OUT);
+  await importAll(b);
+  await waitFor(b, state, s => !!s.file, 'the imported recording');
+  await b.eval(`${APP} a.releaseIdInput = 'https://www.discogs.com/master/99'; await a.openReleaseById(); return '1';`);
+  let s = await waitFor(b, state, s => /master release/.test(s.notice || ''), 'the master-link explanation');
+  console.log('master link ->', JSON.stringify(s));
+  expect(s.release === null, 'no release selected from a master link');
   await b.shot(`${OUT}/id-1-master-notice.png`);
   const input = 'https://www.discogs.com/release/424243-Verify-Artist-Right-Pressing';
-  await b.eval(`${A} a.releaseIdInput = ${JSON.stringify(input)}; await a.openReleaseById(); return '1';`);
-  for (let i = 0; i < 40; i++) { const s = await state(); if (s.regions === 3 && !s.analyzing && !s.loading) break; await b.sleep(250); }
-  console.log('release link ->', JSON.stringify(await state()));
+  await b.eval(`${APP} a.releaseIdInput = ${JSON.stringify(input)}; await a.openReleaseById(); return '1';`);
+  s = await waitFor(b, state, s => s.release === 'Right Pressing' && s.regions === 3 && !s.analyzing && !s.loading, 'the release and 3 regions');
+  console.log('release link ->', JSON.stringify(s));
   await b.shot(`${OUT}/id-2-selected.png`);
-} catch (e) { console.log('ERROR', e.message); }
-finally { console.log(b.logs.filter(l => /error/i.test(l)).join('\n')); await b.close(); }
+  expect(problems(b.logs).length === 0, `no console errors: ${problems(b.logs).join(' | ')}`);
+  console.log('PASS');
+} catch (e) { console.log('FAIL', e.message); process.exitCode = 1; }
+finally { if (b) await b.close(); }

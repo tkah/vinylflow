@@ -76,7 +76,8 @@ def source_wav(tmp_path_factory):
     return out
 
 
-def run_pipeline(tmp_path, source_wav, fmt, album_gain, replaygain, rumble=False, declick="off"):
+def run_pipeline(tmp_path, source_wav, fmt, album_gain, replaygain, rumble=False, declick="off",
+                 ranges=RANGES, folder_setup=None):
     handler = MetadataHandler(discogs_token="", user_agent="")
     handler._release_cache[99] = SeedRelease()  # seeded: never hits Discogs
     session = SessionStore().create(
@@ -84,8 +85,12 @@ def run_pipeline(tmp_path, source_wav, fmt, album_gain, replaygain, rumble=False
         source_duration=28.0, source_size=source_wav.stat().st_size,
         source_bit_depth=16,  # generated WAV is 16-bit
     )
-    session.set_boundaries([B(i + 1, a, b) for i, (a, b) in enumerate(RANGES)])
-    session.set_mappings({1: "A1", 2: "A2", 3: "A3"})
+    session.set_boundaries([B(i + 1, a, b) for i, (a, b) in enumerate(ranges)])
+    session.set_mappings({i + 1: f"A{i + 1}" for i in range(len(ranges))})
+    if folder_setup:  # e.g. an older export already sitting in the album folder
+        album_folder = tmp_path / "out" / "Test Artist - Loud Album"
+        album_folder.mkdir(parents=True)
+        folder_setup(album_folder)
     spec = OutputSpec(
         output_format=fmt, output_dir=tmp_path / "out",
         rumble_filter=rumble, declick=declick,
@@ -237,3 +242,28 @@ def test_pipeline_declick_only_and_album_gain_measure_uses_same_chain(tmp_path, 
     assert "aselect" not in measure[0] and measure[0].count("atrim=") == 3
     extract_afs = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "-filter_complex" not in c]
     assert all(a.startswith("aformat=sample_fmts=dblp,adeclick=t=2.5:b=3:w=30,volume=") for a in extract_afs)
+
+
+def test_replaygain_uses_exactly_this_jobs_files(tmp_path, source_wav):
+    """An older, much louder audio file in the album folder gets no tags and does not move the
+    album value (a glob of the folder would tag it and change the album gain)."""
+    def add_old_export(folder):
+        r = run_ffmpeg(["-f", "lavfi", "-i", "sine=f=330:d=6,volume=0dB", "-c:a", "flac", "-y",
+                        str(folder / "old_export.flac")], capture_output=True)
+        assert r.returncode == 0, r.stderr
+
+    files, _ = run_pipeline(tmp_path, source_wav, "flac", album_gain=False, replaygain=True,
+                            folder_setup=add_old_export)
+    old = files[0].parent / "old_export.flac"
+    assert old.exists() and rg(old) == {}
+    album = AudioProcessor().measure_files(files)
+    assert gain_of(rg(files[0])["REPLAYGAIN_ALBUM_GAIN"]) == pytest.approx(-18.0 - album.integrated, abs=0.1)
+
+
+def test_album_gain_ignores_audio_outside_the_exported_ranges(tmp_path, source_wav):
+    """The loud first tone is not exported (an ignored track): the gain comes from the two
+    exported ranges only, not from the whole file or a (0, end) span."""
+    files, _ = run_pipeline(tmp_path, source_wav, "flac", album_gain=True, replaygain=False,
+                            ranges=[RANGES[1], RANGES[2]])
+    album = AudioProcessor().measure_files(files)
+    assert album.integrated == pytest.approx(-14.0, abs=0.7)

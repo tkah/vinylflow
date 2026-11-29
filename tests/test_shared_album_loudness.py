@@ -230,3 +230,28 @@ def test_reexport_replaces_existing_outputs_on_windows(tmp_path, monkeypatch):
     retry = AlbumJob('reexport', job.members)
     retry.run(audio, handler)
     assert all(item['status'] == 'complete' for item in retry.view()['files']), retry.view()
+
+
+def test_album_warnings_name_what_replaygain_skipped_and_are_not_repeated(tmp_path, monkeypatch):
+    job, handler = make_job(tmp_path, gain=False)
+    audio = AudioProcessor()
+    monkeypatch.setattr(audio, 'measure_files', lambda paths: None)
+    job.run(audio, handler)
+    assert job.warnings == ['Warning: ReplayGain album tags skipped (album loudness could not be measured)']
+
+
+def test_album_warnings_from_every_member_are_listed_once(tmp_path):
+    job, handler = make_job(tmp_path, gain=False, replaygain=False)
+    audio = AudioProcessor()
+    from backend.sessions import pipeline
+    real_run = pipeline.run
+    def run_with_warning(session, spec, release_id, audio_, metadata, on_progress):
+        from backend.sessions import ProgressEvent
+        on_progress(ProgressEvent(phase='fetching_description', fraction=0.25, message='Warning: Album description unavailable'))
+        return real_run(session, spec, release_id, audio_, metadata, on_progress)
+    pipeline.run, original = run_with_warning, pipeline.run
+    try:
+        job.run(audio, handler)
+    finally:
+        pipeline.run = original
+    assert job.warnings == ['Warning: Album description unavailable']

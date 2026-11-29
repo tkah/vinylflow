@@ -47,10 +47,14 @@ def merged():
     return with_borrowed_work(load(16440030), load(9326206), source())
 
 
-def tags(release, position, prefix=True, job=None):
-    """Tags as an export of ``job`` positions would write them (an umbrella shares its first
-    part's position, so A1 is the first movement only when another part is exported too)."""
-    return HANDLER._build_tag_set(FakeTrack(position), release, None, SEQ, job, prefix)
+def tags(release, position, prefix=True, job=None, split=None):
+    """Tags as an export of ``job`` positions would write them.  ``split`` = the umbrella positions
+    the client says are split (an umbrella shares its first part's position, so A1 is the first
+    movement only when its work is split); by default every umbrella is, as a borrowed work is
+    inserted unfolded."""
+    if split is None:
+        split = [track.position for track in release.tracks if track.parts]
+    return HANDLER._build_tag_set(FakeTrack(position), release, None, SEQ, job, prefix, split_works=split)
 
 
 # ---- the per-job copy ----
@@ -97,7 +101,9 @@ def test_unknown_length_makes_the_umbrella_length_unknown():
 
 
 def test_works_with_custom_tracks_applied_afterwards():
-    result = with_custom_tracks(merged(), [("B1.2", "Renamed")])
+    # A part is renamed only for a work the user split (the request's split_works), as the client sends it
+    release = merged()
+    result = with_custom_tracks(release, [("B1.2", "Renamed")], [release.tracks[0].position])
     assert [p["title"] for p in result.tracks[0].parts if p["position"] == "B1.2"] == ["Renamed"]
     assert result.tracks[0].credits_resolved
     assert result.fallback_credits is not None
@@ -305,8 +311,9 @@ def test_pipeline_applies_the_title_source_before_custom_tracks(tmp_path):
             return "Album"
 
         def tag_file(self, file_path, track, release, cover_data, output_format, track_numbering="vinyl",
-                     job_positions=None, prefix_part_titles=True):
-            titles[track.vinyl_number] = HANDLER._build_tag_set(track, release, None, SEQ, job_positions).title
+                     job_positions=None, prefix_part_titles=True, split_works=None):
+            titles[track.vinyl_number] = HANDLER._build_tag_set(
+                track, release, None, SEQ, job_positions, split_works=split_works).title
 
     store = SessionStore()
     audio_file = tmp_path / "s.wav"
@@ -315,7 +322,8 @@ def test_pipeline_applies_the_title_source_before_custom_tracks(tmp_path):
     session.set_boundaries([FakeBoundary(1, 0, 60), FakeBoundary(2, 60, 120)])
     session.set_mappings({1: "A1", 2: "B1.1"})
     spec = OutputSpec(output_format="flac", output_dir=tmp_path / "out", replaygain=False, track_numbering=SEQ,
-                      title_source=source(), custom_tracks=(("B1.1", "Renamed"),))
+                      title_source=source(), custom_tracks=(("B1.1", "Renamed"),),
+                      split_works=("A1",))   # the borrowed work is inserted unfolded: the client sends it
     pipeline.run(session, spec, 16440030, FakeAudio(), Metadata(release=primary), lambda event: None)
     assert titles["A1"] == "Gaîté Parisienne: Allegro"
     assert titles["B1.1"] == "Gaîté Parisienne: Renamed"

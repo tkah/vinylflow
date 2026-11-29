@@ -15,7 +15,9 @@ function serialize(raw, id) {
         const parts = (t.sub_tracks || []).map(p => ({ position: p.position, title: p.title, duration: p.duration || '' }));
         const first = parts[0].position;
         const position = /^[A-Z]+$/.test(first) ? first + '1' : /^[A-Z]+\d+/.test(first) ? first.match(/^[A-Z]+\d+/)[0] : 'A1';
-        return { position, title: t.title, duration: t.duration || '', parts };
+        // What _serialize_track sends: the flag says whether the work's parts are distinct lettered positions
+        const splittable = parts.every(p => /^[A-Z]+\d+(?:[.\-]?[a-z]+|[.\-]\d+)?$/.test(p.position));
+        return { position, title: t.title, duration: t.duration || '', parts, splittable };
     });
     return { id, artist: raw.artists?.[0]?.name || 'Boston Pops Orchestra', title: raw.title, year: raw.year, label: 'RCA', tracks };
 }
@@ -70,10 +72,12 @@ const SCAN = { ready: true, music_start: 10, music_end: 2400, side_changes: [[13
     let a = mk();
     let works = a.replaceableWorks();
     assert.deepStrictEqual(works.map(w => [w.position, w.slots]), [['A1', ['A', 'B1']], ['B2', ['B2a', 'B2b', 'B2c', 'B2d']]]);
+    // Gaîté (parts A, B1) is not splittable, so the only work the Split button offers is Gayne
+    assert.deepStrictEqual(a.indexTracks.map(e => e.title), ['Gayne Ballet Suite']);
     a.setIndexUnfolded(a.indexTracks[0], true);
     works = a.replaceableWorks();
-    assert.deepStrictEqual(works.map(w => [w.position, w.slots, w.folded]), [['A1', ['A', 'B1'], false], ['B2', ['B2a', 'B2b', 'B2c', 'B2d'], true]]);
-    assert.strictEqual(works[0].count, 2);
+    assert.deepStrictEqual(works.map(w => [w.position, w.slots, w.folded]), [['A1', ['A', 'B1'], true], ['B2', ['B2a', 'B2b', 'B2c', 'B2d'], false]]);
+    assert.strictEqual(works[1].count, 4);
     a = mk({ id: 5, artist: 'X', title: 'Y', tracks: [{ position: 'A1', title: 'One', duration: '' }, { position: 'A3', title: 'Over', duration: '' }] });
     assert.deepStrictEqual(a.replaceableWorks().map(w => [w.position, w.slots]), [['A1', ['A1']], ['A3', ['A3']]]);
 
@@ -375,6 +379,14 @@ const SCAN = { ready: true, music_start: 10, music_end: 2400, side_changes: [[13
     plain.trackCountMismatch = true;
     assert.strictEqual(plain.canUseMovements, true, 'more detected tracks than the release lists: offered');
     assert.strictEqual(mk().canUseMovements, true, 'a release with an index track: offered');
+    // a release whose only work cannot be split (Gaîté: parts A, B1) is exactly the case the feature is for
+    const gaiteOnly = primaryRelease();
+    gaiteOnly.tracks = gaiteOnly.tracks.slice(0, 1);
+    const onlyGaite = mk(gaiteOnly, ['A', 'B']);
+    assert.deepStrictEqual(onlyGaite.indexTracks, [], 'no Split button for it');
+    assert.strictEqual(onlyGaite.canUseMovements, true, 'but the movements are still offered');
+    onlyGaite.selectedRelease = { ...gaiteOnly, tracks: [{ position: 'A1', title: 'Plain', duration: '' }] };
+    assert.strictEqual(onlyGaite.canUseMovements, false, 'a plain track with matching counts: not offered');
 
     console.log('title_source tests passed');
 })().catch(error => { console.error(error); process.exit(1); });

@@ -96,7 +96,7 @@ def run(
                 )
             release = with_borrowed_work(release, donor, spec.title_source)
         if spec.custom_tracks:
-            release = with_custom_tracks(release, spec.custom_tracks)
+            release = with_custom_tracks(release, spec.custom_tracks, spec.split_works)
 
         session.link_release(release)
         session.mark_processing(run_record)
@@ -108,6 +108,8 @@ def run(
         # Every position this export covers (an album job's members included): numbering,
         # and which split (index) track parts are exported, depend on all of them.
         job_positions = list(spec.job_positions) or [t.vinyl_number for t in tracks]
+        # Only when some work is split, so the default calls stay unchanged
+        split_extras = {"split_works": list(spec.split_works)} if spec.split_works else {}
         # Every (temp, final) path this export writes, decided before anything is written: none
         # may be the source, e.g. an earlier export picked again to re-split it. The loop uses
         # these exact paths.
@@ -116,7 +118,7 @@ def run(
                 album_folder / f"temp_{track.vinyl_number}{ext}",
                 album_folder / metadata_handler.create_track_filename(
                     track, release, spec.output_format, job_positions,
-                    prefix_part_titles=spec.prefix_part_titles,
+                    prefix_part_titles=spec.prefix_part_titles, **split_extras,
                 ),
             )
             for track in tracks
@@ -191,6 +193,7 @@ def run(
                 track_numbering=spec.track_numbering,
                 job_positions=job_positions,
                 prefix_part_titles=spec.prefix_part_titles,
+                **split_extras,
                 **tag_extras,
             )
 
@@ -340,8 +343,15 @@ def _write_replaygain_tags(
 
 def write_replaygain_paths(paths, output_format, audio_processor, metadata_handler, on_progress,
                           include_album=True):
-    """Tag only the explicit successful outputs, measuring their combined programme once."""
+    """Tag only the explicit successful outputs, measuring their combined programme once.
+
+    ``paths`` is exactly what the job wrote, never a glob of the folder (it may hold older
+    exports).  Two cuts on one position share an output file, which counts once.  The progress
+    message says what happened: each skipped or missing piece is named, none fails the job."""
+    paths = list(dict.fromkeys(paths))
     total = len(paths)
+    if total == 0:
+        return False
     per_file = []
     for i, path in enumerate(paths):
         on_progress(
@@ -378,10 +388,10 @@ def write_replaygain_paths(paths, output_format, audio_processor, metadata_handl
     album_gain = format_replaygain_gain(replaygain_gain_db(album)) if album else None
     album_peak = format_replaygain_peak(album.true_peak) if album else None
 
-    written = 0
+    write_failures = 0
     for path, loud in zip(paths, per_file):
         if loud is None and album is None:
-            continue
+            continue  # nothing to write for this file
         try:
             ok = metadata_handler.write_replaygain(
                 path,
@@ -394,13 +404,21 @@ def write_replaygain_paths(paths, output_format, audio_processor, metadata_handl
         except Exception:
             traceback.print_exc()
             ok = False
-        written += 1 if ok else 0
+        write_failures += 0 if ok else 1
 
-    if written == total and not include_album:
+    problems = []
+    if include_album and album is None:
+        problems.append("album tags skipped (album loudness could not be measured)")
+    unmeasured = sum(1 for loud in per_file if loud is None)
+    if unmeasured:
+        problems.append(f"track tags missing for {unmeasured} of {total} files")
+    if write_failures:
+        problems.append(f"tags could not be written for {write_failures} of {total} files")
+    if problems:
+        message = "Warning: ReplayGain " + "; ".join(problems)
+    elif not include_album:
         message = "Track ReplayGain tags written; shared album tags skipped"
-    elif written == total and album is not None:
-        message = f"ReplayGain tags written (album {album_gain})"
     else:
-        message = f"Warning: ReplayGain tags written for {written}/{total} files"
+        message = f"ReplayGain tags written (album {album_gain})"
     on_progress(ProgressEvent(phase="replaygain", fraction=0.98, message=message))
-    return written == total and (album is not None or not include_album)
+    return not problems

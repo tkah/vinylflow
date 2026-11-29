@@ -36,6 +36,11 @@ class AlbumJob:
         return {'job_id': self.id, 'status': self.status, 'gain_db': self.gain_db,
                 'warnings': list(self.warnings), 'files': [dict(item) for item in self.files.values()]}
 
+    def warn(self, message):
+        """Record a warning once: members of one album often report the same problem."""
+        if message not in self.warnings:
+            self.warnings.append(message)
+
     def run(self, audio, metadata):
         """Own reservations until every successful file has finished shared tagging."""
         self.status = 'processing'
@@ -65,7 +70,7 @@ class AlbumJob:
                 def progress(event, item=item):
                     item.update(progress=event.fraction, message=event.message)
                     if event.message.startswith('Warning:'):
-                        self.warnings.append(event.message)
+                        self.warn(event.message)
                 spec = replace(member.spec, shared_album=True, shared_gain_db=self.gain_db,
                                replaygain=False, defer_completion=True, job_positions=job_positions)
                 try:
@@ -81,12 +86,12 @@ class AlbumJob:
                 if not complete:
                     self.warnings.append('Shared album ReplayGain skipped: the album export is incomplete. Track tags are retained.')
                 def tagging(event):
+                    if event.message.startswith('Warning:'):
+                        self.warn(event.message)  # names what was skipped or missing
                     for member in successful:
                         self.files[member.session.id].update(progress=event.fraction, message=event.message)
-                ok = pipeline.write_replaygain_paths(paths, self.members[0].spec.output_format,
+                pipeline.write_replaygain_paths(paths, self.members[0].spec.output_format,
                     audio, metadata, tagging, include_album=complete)
-                if not ok:
-                    self.warnings.append('Some ReplayGain measurements or tags could not be written.')
             for member in successful:
                 session = member.session
                 run = session.last_run

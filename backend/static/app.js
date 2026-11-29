@@ -50,6 +50,13 @@ let globalListenersBound = false;
 // (imported file gone / changed), so the audio URL would be refused the same way: no fallback player.
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
 // Where the player volume (0-1) is remembered between sessions
+// Export progress messages with this prefix are problems the export survived (a skipped step).
+const PROGRESS_WARNING_PREFIX = 'Warning:';
+// Settings fields saveExportDefault mirrors from the server's reply into `config`.
+const EXPORT_DEFAULT_CONFIG_FIELDS = [
+    'output_format', 'rumble_filter', 'declick', 'hum_filter', 'hum_freq',
+    'hiss_reduction', 'hiss_strength', 'album_gain', 'replaygain'
+];
 const PLAYER_VOLUME_STORAGE_KEY = 'vinylflow.playerVolume.v1';
 const DEFAULT_PLAYER_VOLUME = 1;
 // Dashed ghost markers on the waveform: where the Discogs lengths expect each break (not draggable).
@@ -146,9 +153,16 @@ function waveStartForThumbLeft(left, view, barWidth) {
     if (travel <= 0 || span >= 1) return 0;
     return Math.max(0, Math.min(1, left / travel)) * (1 - span);
 }
-// Custom tracks (must match CustomTrack in backend/api.py): new positions are A1/B12; titles <= 200 chars.
-const CUSTOM_POSITION_RE = /^[A-Z]+\d+$/;
+// Custom and renamed tracks (must match CustomTrack in backend/api.py). A position is side letters + number,
+// optionally a sub-index: A1, B12, B4a, B4.a, B4.1, B4-2; the same pattern as PART_POSITION_PATTERN in
+// metadata_handler.py, so a rename never reaches the server as a 422.  Titles are <= 200 chars.
+const POSITION_RE = /^[A-Z]+\d+(?:[.\-]?[a-z]+|[.\-]\d+)?$/;
+const MAX_CUSTOM_TRACKS = 99;
+// Value of the mapping dropdown's last option; it opens the custom-track form instead of mapping the row
+const CUSTOM_TRACK_OPTION = 'custom';
 const CUSTOM_TITLE_MAX = 200;
+// Unicode category Cc (the server refuses these in a title)
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/;
 // Toast stack cap: past it the oldest toast without an action makes room (an Undo is never evicted)
 const MAX_TOASTS = 5;
 // How long an Undo toast stays (ms)
@@ -560,6 +574,7 @@ function vinylApp() {
         batchItems: [],
         batchSummary: null,
         _activeExportFileId: null,
+        _progressWarnings: {},   // fileId -> { runId, seen: Set of warning messages already toasted for that export run }
         _exportAttempt: 0,
         _batchFileId: null,
         _batchResolve: null,
@@ -580,7 +595,7 @@ function vinylApp() {
             { id: 'off', label: 'Off' }, { id: 'light', label: 'Light' },
             { id: 'medium', label: 'Medium' }, { id: 'strong', label: 'Strong' }
         ],
-        albumGain: false,      // one gain for the whole album (-14 LUFS), off by default
+        albumGain: false,      // one gain for the whole album (about -14 LUFS), off by default
 
         // Hum removal + hiss reduction (Plan 07 slice 4): both off by default.
         humFilter: false,      // mains-hum notch (+ harmonics)
@@ -836,6 +851,18 @@ function vinylApp() {
             if (fn) fn();
         },
 
+        /** A response's `detail` as text: FastAPI sends a list of {loc, msg} objects for a request it rejects (422). */
+        detailText(detail) {
+            if (Array.isArray(detail)) {
+                return detail.map(item => {
+                    if (!item || typeof item !== 'object') return String(item);
+                    const field = Array.isArray(item.loc) ? item.loc.filter(part => part !== 'body').join(' > ') : '';
+                    return field ? `${field}: ${item.msg}` : String(item.msg ?? '');
+                }).filter(Boolean).join('; ');
+            }
+            return typeof detail === 'string' ? detail : '';
+        },
+
         /** Convenience for error toasts from catch blocks */
         notifyError(prefix, error) {
             const detail = error && error.message ? error.message : String(error || '');
@@ -1047,6 +1074,7 @@ function vinylApp() {
                 hum: state.humFilter, frequency: state.humFreq, hiss: state.hissReduction,
                 gain: state.albumGain, replaygain: state.replaygain, depth: state.bitDepth,
                 prefixPartTitles: state.prefixPartTitles !== false,
+                splitWorks: this.splitWorksOf(state.selectedRelease),
                 titleSource: state.titleSource || null,
                 outputDir: this.config.output_dir,
                 albumDescription: this.config.album_description === true
@@ -1275,6 +1303,7 @@ function vinylApp() {
                 album_description: this.config.album_description === true,
                 custom_tracks: this.customTracksPayload(state.selectedRelease),
                 prefix_part_titles: state.prefixPartTitles !== false,
+                split_works: this.splitWorksOf(state.selectedRelease),
                 // Contract: only these four keys (label/work are display-only workspace fields).
                 ...(state.titleSource ? { title_source: {
                     release_id: state.titleSource.release_id, replace_position: state.titleSource.replace_position,
@@ -1448,6 +1477,39 @@ function vinylApp() {
         },
 
         /**
+         * A progress message that starts with "Warning:" is replaced by the next step within moments,
+         * so each one is also shown as a sticky warning toast: once per distinct message per export
+         * run (live progress, the job's own `warnings` list on completion or failure, and the polling
+         * fallback all deliver it).  Runs are told apart by the server's `run_id`, so a tab that did
+         * not start a run still toasts when a later run repeats the same text.  The warning belongs to
+         * `fileId`'s job, whether or not that recording is open; when it isn't, the toast names it
+         * (`filename` from the job data covers a file this tab does not list).  Shared album jobs keep
+         * their warnings in the album card (`albumWarnings`) instead, and send none of these.
+         */
+        surfaceProgressWarning(fileId, message, runId, filename) {
+            if (typeof message !== 'string' || !message.startsWith(PROGRESS_WARNING_PREFIX)) return;
+            let record = this._progressWarnings[fileId];
+            if (!record || record.runId !== (runId || null)) {
+                record = this._progressWarnings[fileId] = { runId: runId || null, seen: new Set() };
+            }
+            if (record.seen.has(message)) return;
+            record.seen.add(message);
+            let text = message.slice(PROGRESS_WARNING_PREFIX.length).trim();
+            if (fileId !== this.currentFileId) {
+                const listed = this.uploadedFiles.find(entry => entry.id === fileId);
+                const name = (listed && listed.filename) || filename;
+                if (name) text = `${name}: ${text}`;
+            }
+            this.notify(text, { type: 'warning' });
+        },
+
+        /** Toast every warning a job (a status reply or a complete / error broadcast) carries. */
+        surfaceJobWarnings(job) {
+            if (!job || !Array.isArray(job.warnings)) return;
+            job.warnings.forEach(message => this.surfaceProgressWarning(job.file_id, message, job.run_id, job.filename));
+        },
+
+        /**
          * Handle WebSocket messages
          */
         handleWebSocketMessage(data) {
@@ -1462,6 +1524,8 @@ function vinylApp() {
                     break;
 
                 case 'progress':
+                    // A warning counts even when another recording is open or exporting meanwhile.
+                    this.surfaceProgressWarning(data.file_id, data.message, data.run_id, data.filename);
                     if (data.file_id === this._activeExportFileId) this.exportProgress(data.file_id, data.progress, data.message);
                     break;
 
@@ -1482,10 +1546,12 @@ function vinylApp() {
                     break;
 
                 case 'complete':
+                    this.surfaceJobWarnings(data);
                     this.completeExport(data.file_id, data.tracks || []);
                     break;
 
                 case 'error':
+                    if (data.recoverable !== true) this.surfaceJobWarnings(data);   // an export failure still reports what it skipped
                     if (data.file_id === this._activeExportFileId && data.recoverable !== true) {
                         this.failExport(data.file_id, data.message);
                     } else if (data.file_id === this.currentFileId) {
@@ -1811,15 +1877,10 @@ function vinylApp() {
                 });
                 if (response.ok) {
                     const data = await response.json();
-                    this.config.output_format = data.output_format;
-                    this.config.rumble_filter = data.rumble_filter;
-                    this.config.declick = data.declick;
-                    this.config.hum_filter = data.hum_filter;
-                    this.config.hum_freq = data.hum_freq;
-                    this.config.hiss_reduction = data.hiss_reduction;
-                    this.config.hiss_strength = data.hiss_strength;
-                    this.config.album_gain = data.album_gain;
-                    this.config.replaygain = data.replaygain;
+                    // A reply without a field leaves that value as it is (never writes undefined).
+                    for (const field of EXPORT_DEFAULT_CONFIG_FIELDS) {
+                        if (data[field] !== undefined) this.config[field] = data[field];
+                    }
                 }
             } catch (error) {
                 console.error('Failed to save export default:', error);
@@ -2328,6 +2389,7 @@ function vinylApp() {
             entry.committed = true;
             const workspace = this.workspaces[fileId];
             delete this.workspaces[fileId];
+            delete this._progressWarnings[fileId];   // the file is going for good
             this.persistWorkspaces();
             if (entry.toastId) this.dismissToast(entry.toastId, 'commit');
             try {
@@ -2519,6 +2581,7 @@ function vinylApp() {
          */
         restoreEdits(snap, { rebuildRegions = true } = {}) {
             this.boundaryEditCount++;   // an Undo replaces the boundaries outside detection
+            this.trackForm = null;
             this.detectedTracks = snap.tracks.map(t => ({ ...t }));
             this.customMapping = [...snap.mapping];
             this.trackMappingReversed = snap.reversed;
@@ -3161,7 +3224,7 @@ function vinylApp() {
                 const file = this.uploadedFiles.find(f => f.id === fileId);
                 if (!file) continue;
                 seen.add(choice.release.id);
-                out.push({ fileId, filename: file.filename, release: choice.release });
+                out.push({ fileId, filename: file.filename, release: choice.release, titleSource: choice.titleSource || null });
             }
             return out;
         },
@@ -3171,7 +3234,9 @@ function vinylApp() {
             const choices = {};
             for (const file of this.uploadedFiles) {
                 const state = this.workspaceFor(file.id);
-                if (state?.selectedRelease) choices[file.id] = { release: state.selectedRelease, sides: state.selectedSides };
+                if (state?.selectedRelease) {
+                    choices[file.id] = { release: state.selectedRelease, sides: state.selectedSides, titleSource: state.titleSource || null };
+                }
             }
             return choices;
         },
@@ -3278,6 +3343,7 @@ function vinylApp() {
             const targets = this.targetTracks;
             const last = targets.length ? targets[targets.length - 1].releaseIdx : null;
             this.trackMappingReversed = false;
+            this.trackForm = null;   // an open form's row would now map to another track
             this.customMapping = Array.from({ length: this.detectedTracks.length }, (_, i) =>
                 targets[i]?.releaseIdx ?? last ?? i
             );
@@ -3425,23 +3491,37 @@ function vinylApp() {
          * Select a release from search results, resolve which side(s) the
          * recording covers and (re)run detection for that many tracks.
          */
-        selectRelease(release) {
+        selectRelease(release, { titleSource = null } = {}) {
             if (!Array.isArray(release?.tracks)) return;   // nothing to select; leaves a pick still loading alone
             // Latest click wins even when refused: an older card still loading must not land later
             this._pendingPickId = null;
             if (this.refusePickWhileBusy()) return;
 
-            this.selectedRelease = release;
+            const resplit = this.withSplitsOfOtherRecordings(release);
+            this.selectedRelease = resplit.release;
+            const installed = this.selectedRelease;   // as read back (Alpine's proxy), for the Undo's identity check
             this.loadAlbumDescription();
-            this.prefixPartTitles = true;  // a per-release choice
-            this.titleSource = null;       // borrowed movements belong to the previous release
+            // A per-release choice: the other recording's when its split came along, else the prefix on
+            this.prefixPartTitles = resplit.prefix ?? true;
+            // Borrowed movements belong to the previous release, unless the release handed over is the one
+            // that holds them (selectSameRelease): then the title source that explains its tracks comes along
+            this.titleSource = titleSource ? JSON.parse(JSON.stringify(titleSource)) : null;
             this.closeMovementsPanel();
             this.resetDonors();
-            this.applySideSuggestion(release);
+            this.applySideSuggestion(installed);   // from the split tracks: the sides' lengths are the parts'
             this.rememberChoice();
 
             this.resetMappingToTargets();
             this.afterTargetsChanged();
+            if (resplit.release !== release) this.announceSplitsOfOtherRecordings(installed);
+        },
+
+        /**
+         * The "Use same release as <file>" shortcut: that workspace's release object, which holds borrowed
+         * movement tracks when it has a title source, so the title source comes along (a copy).
+         */
+        selectSameRelease(shortcut) {
+            this.selectRelease(shortcut.release, { titleSource: shortcut.titleSource });
         },
 
         /**
@@ -3962,6 +4042,7 @@ function vinylApp() {
                     return;
                 }
                 this.selectedRelease = release;
+                this.trackForm = null;   // the Undo re-points the mapping: an open form would save onto another track
                 this.resetDonors();
                 if (resuggest) {
                     // The suggestion belongs to the release's lengths, which are gone again
@@ -4003,12 +4084,11 @@ function vinylApp() {
         get indexTracks() {
             const out = [];
             (this.selectedRelease?.tracks || []).forEach((t, index) => {
-                if (t.parts?.length) {
+                if (this.canSplit(t)) {
                     out.push({ umbrella: t, unfolded: false, index, count: t.parts.length });
                 } else if (t.umbrella) {
-                    const last = out[out.length - 1];
-                    if (last?.unfolded && last.umbrella.position === t.umbrella.position &&
-                        last.umbrella.title === t.umbrella.title) last.count++;
+                    const entry = out.find(candidate => candidate.unfolded && this.isPartOf(t, candidate.umbrella));
+                    if (entry) entry.count++;
                     else out.push({ umbrella: t.umbrella, unfolded: true, index, count: 1 });
                 }
             });
@@ -4017,6 +4097,97 @@ function vinylApp() {
                 const first = parts[0].position, last = parts[parts.length - 1].position;
                 return { ...e, title: e.umbrella.title, range: first === last ? first : `${first}\u2013${last}` };
             });
+        },
+
+        /**
+         * An umbrella (index) track the user may split into parts: the server flags a work whose parts
+         * lack distinct lettered positions `splittable: false` (it keeps its parts: a title source reads
+         * them), and a work built by the client (a title source's movements) has no flag, so it counts.
+         */
+        canSplit(track) {
+            return !!track?.parts?.length && track.splittable !== false;
+        },
+
+        /**
+         * Positions of the umbrella (index) tracks of `release` that are split into parts, sorted.
+         * The server numbers and titles parts from this list, never from what a job exports:
+         * a recording exported on its own still has to know a work on another side is split.
+         */
+        splitWorksOf(release) {
+            const positions = new Set();
+            for (const track of release?.tracks || []) {
+                if (track.umbrella?.position) positions.add(track.umbrella.position);
+            }
+            return [...positions].sort();
+        },
+
+        /**
+         * `release`, or a copy of it with the works another recording's workspace holds split for
+         * the same release id split again (derived from the workspaces like the release shortcuts):
+         * the recording of the other side starts with the same split, so its numbering agrees.
+         * Copy-on-write, no toast, no detection beyond what picking a release does anyway.
+         */
+        withSplitsOfOtherRecordings(release) {
+            const positions = new Set();
+            let prefix = null;   // the first such workspace's prefix choice
+            for (const file of this.uploadedFiles) {
+                if (file.id === this.currentFileId) continue;
+                const state = this.workspaceFor(file.id);
+                if (state?.selectedRelease?.id !== release.id) continue;
+                if (state.titleSource) continue;   // its umbrella positions are borrowed movements, not Discogs splits
+                const found = this.splitWorksOf(state.selectedRelease);
+                if (!found.length) continue;
+                found.forEach(position => positions.add(position));
+                if (prefix === null) prefix = state.prefixPartTitles !== false;
+            }
+            if (!positions.size || !Array.isArray(release.tracks)) return { release, prefix: null };
+            const tracks = [];
+            let splitAny = false;
+            for (const track of release.tracks) {
+                if (this.canSplit(track) && positions.has(track.position)) {
+                    const umbrella = JSON.parse(JSON.stringify(track));
+                    tracks.push(...umbrella.parts.map(part => ({ position: part.position, title: part.title, duration: part.duration, umbrella })));
+                    splitAny = true;
+                } else {
+                    tracks.push({ ...track });
+                }
+            }
+            if (!splitAny) return { release, prefix: null };
+            return { release: { ...release, tracks }, prefix };
+        },
+
+        /** Say that the pick came up split like the other recording's, with an Undo that keeps the works whole. */
+        announceSplitsOfOtherRecordings(installed) {
+            const titles = this.indexTracks.filter(entry => entry.unfolded).map(entry => entry.title);
+            const fileId = this.currentFileId;
+            this.notifyUndo(`Split ${titles.join(', ')} into parts, as on your other recording.`, () => {
+                // (Undo's own guard, undoBlockedReason, already refuses another file, analyzing and exporting)
+                if (this.selectedRelease !== installed) {
+                    this.notify('The release has changed since; this Undo no longer applies.', { type: 'warning', timeout: 6000 });
+                    return;
+                }
+                // One edit and one re-detection: the first work's re-detection would mark the recording as
+                // analyzing and make a per-work loop skip the rest.
+                this.mergeAllIndexTracks();
+            }, { fileId, type: 'info' });
+        },
+
+        /** Keep every split work of the selected release as one track, in a single copy-on-write edit. */
+        mergeAllIndexTracks() {
+            const release = this.selectedRelease;
+            const entries = this.indexTracks.filter(entry => entry.unfolded);
+            if (!release || !entries.length) return;
+            const allSides = this.selectedSides.length === this.sideChips.length;
+            const edited = { ...release, tracks: JSON.parse(JSON.stringify(release.tracks)) };
+            // Last work first, so the earlier entries' indexes stay valid; exactly each work's parts
+            // go (never a custom track between them), as in setIndexUnfolded
+            for (const entry of entries.slice().reverse()) {
+                const umbrella = JSON.parse(JSON.stringify(entry.umbrella));
+                edited.tracks = edited.tracks.filter(track => !this.isPartOf(track, umbrella));
+                edited.tracks.splice(entry.index, 0, umbrella);
+            }
+            this.selectedRelease = edited;
+            this.afterIndexChange(release.id, allSides);
         },
 
         /** The first split work's first part as it will be titled, for the prefix checkbox; or ''. */
@@ -4045,14 +4216,25 @@ function vinylApp() {
                 ? umbrella.parts.map(p => ({ position: p.position, title: p.title, duration: p.duration, umbrella }))
                 : [umbrella];
             const edited = { ...release, tracks: JSON.parse(JSON.stringify(release.tracks)) };
-            edited.tracks.splice(entry.index, unfold ? 1 : entry.count, ...replacement);
+            if (unfold) {
+                edited.tracks.splice(entry.index, 1, ...replacement);
+            } else {
+                // Exactly the tracks of this work, wherever they sit: never a custom track between them
+                edited.tracks = edited.tracks.filter(track => !this.isPartOf(track, umbrella));
+                edited.tracks.splice(entry.index, 0, umbrella);
+            }
             this.selectedRelease = edited;
             const installed = this.selectedRelease;
             this.afterIndexChange(release.id, snapshot.all);
 
+            // Renames of parts live on the part tracks, which the umbrella replaces again
+            const droppedRenames = unfold ? 0 : release.tracks
+                .filter(track => this.isPartOf(track, umbrella) && track.renamed).length;
+            const droppedNote = droppedRenames
+                ? ` ${droppedRenames} part rename${droppedRenames === 1 ? ' was' : 's were'} dropped.` : '';
             this.notifyUndo(unfold
                 ? `${umbrella.title}: split into ${umbrella.parts.length} parts.`
-                : `${umbrella.title}: kept as one track.`, () => {
+                : `${umbrella.title}: kept as one track.${droppedNote}`, () => {
                 if (this.selectedRelease !== installed) {
                     this.refuseReleaseUndo();
                     return;
@@ -4085,8 +4267,10 @@ function vinylApp() {
          * when it can help: the release has an index track (a work), or detection disagrees with its track count.
          */
         get canUseMovements() {
+            // A work counts whether or not it can be split (its parts may be unlettered movements)
+            const hasWork = (this.selectedRelease?.tracks || []).some(track => track.parts?.length || track.umbrella);
             return !!this.selectedRelease && !this.currentLocked && !this.titleSource &&
-                (this.indexTracks.length > 0 || this.trackCountMismatch);
+                (hasWork || this.trackCountMismatch);
         },
 
         openMovementsPanel() {
@@ -4446,6 +4630,7 @@ function vinylApp() {
          */
         reverseMapping() {
             if (this.analyzing) return;   // a running detection's reply would reset the mapping
+            this.trackForm = null;   // an open form's row is about to map to another track
             this.trackMappingReversed = !this.trackMappingReversed;
 
             if (this.trackMappingReversed) {
@@ -4476,6 +4661,7 @@ function vinylApp() {
          */
         setMapping(idx, value) {
             if (this.analyzing) return;
+            this.trackForm = null;   // the form was opened for the track this row used to map to
             const mapping = [...this.customMapping];
             mapping[idx] = Number(value);
             this.customMapping = mapping;
@@ -4495,8 +4681,38 @@ function vinylApp() {
             return m ? [m[1], Number(m[2]), Number(m[3] || 0)] : [String(position || ''), 0, 0];
         },
 
+        /** A typed position as stored: trimmed, side letters upper-case, a suffix letter left as typed (B4a). */
+        normalizePosition(text) {
+            return String(text || '').trim().replace(/^[A-Za-z]+/, letters => letters.toUpperCase());
+        },
+
         comparePositionKeys(a, b) {
             return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] - b[1]) || (a[2] - b[2]);
+        },
+
+        /** True when `track` is a part of the split work `umbrella` (the same work: position and title). */
+        isPartOf(track, umbrella) {
+            return !!track?.umbrella && track.umbrella.position === umbrella.position && track.umbrella.title === umbrella.title;
+        },
+
+        /**
+         * Index at which a track with this position goes: after the last track that sorts at or before it,
+         * and never inside a split work.  The parts of a work are one run (the server holds the work as one
+         * track, which a new track sorts before or after), so a position that falls among them goes after
+         * the whole run; merging the work back then takes exactly its parts.
+         */
+        sortedInsertIndex(tracks, position) {
+            const key = this.positionKey(position);
+            let at = 0;
+            tracks.forEach((track, i) => {
+                // A part sorts by its work's position, as the server sorts the one umbrella track
+                // (with_custom_tracks): A3a goes after a work at A3 whose parts are A3.1-A3.3
+                const sortPosition = track.umbrella ? track.umbrella.position : track.position;
+                if (this.comparePositionKeys(this.positionKey(sortPosition), key) <= 0) at = i + 1;
+            });
+            const work = tracks[at - 1]?.umbrella;
+            while (work && this.isPartOf(tracks[at], work)) at++;
+            return at;
         },
 
         /** Every position the release uses, index-track parts included. */
@@ -4504,6 +4720,9 @@ function vinylApp() {
             const used = new Set();
             for (const t of release?.tracks || []) {
                 used.add(t.position);
+                // A split work's umbrella shares its first part's position: still taken, or a merge would
+                // leave two tracks there and the server would rename the whole work
+                if (t.umbrella) used.add(t.umbrella.position);
                 for (const part of t.parts || []) used.add(part.position);
             }
             return used;
@@ -4522,7 +4741,7 @@ function vinylApp() {
 
         /** Mapping dropdown handler: "Custom track..." opens the form, anything else maps the row. */
         onMappingSelect(idx, select) {
-            if (select.value !== 'custom') return this.setMapping(idx, select.value);
+            if (select.value !== CUSTOM_TRACK_OPTION) return this.setMapping(idx, select.value);
             select.value = String(this.customMapping[idx]);
             this.openTrackForm(idx, 'add');
         },
@@ -4534,6 +4753,12 @@ function vinylApp() {
                 this.trackForm.fileId === this.currentFileId) { this.trackForm = null; return; }
             const mapped = this.mappedTrack(idx);
             if (mode === 'edit' && !mapped) return;
+            // A folded index track keeps its title in its parts' umbrella copy once split, so a rename
+            // there would reach the export only while it stays folded: ask for the split first.
+            if (mode === 'edit' && this.canSplit(mapped)) {
+                this.notify('Split this index track into its parts to rename a movement.', { type: 'info', timeout: 5000 });
+                return;
+            }
             // Rows (their detected-track numbers) that also use the entry being edited. A renamed title
             // would show on all of them, so a shared entry saves a new custom track for this row instead.
             const sharedWith = mode === 'edit' ? this.otherRowsOnTrack(idx) : [];
@@ -4543,6 +4768,27 @@ function vinylApp() {
                 position: mode === 'add' || sharedWith.length ? this.suggestCustomPosition(idx) : mapped.position,
                 title: mode === 'add' ? '' : mapped.title
             };
+            // The position is what a new track needs first; a rename starts on the title
+            this.focusLater(mode === 'add' ? `tf-pos-${idx}` : `tf-title-${idx}`);
+        },
+
+        /** Focus an element by id once Alpine has rendered it (no-op without a document). */
+        focusLater(id) {
+            this.$nextTick(() => {
+                if (typeof document === 'undefined') return;
+                const element = document.getElementById(id);
+                if (!element) return;
+                element.focus();
+                // x-show may only reveal the form after this tick, and a hidden element cannot take focus
+                if (document.activeElement !== element && typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(() => element.focus());
+                }
+            });
+        },
+
+        /** Back to the control the form came from: the dropdown for a new track, else the Rename button. */
+        focusRowControl(idx, mode) {
+            this.focusLater(mode === 'add' ? `map-select-${idx}` : `rename-track-${idx}`);
         },
 
         /** Numbers of the other, non-ignored detected tracks mapped to the same release entry as row idx. */
@@ -4571,7 +4817,12 @@ function vinylApp() {
             return `Also used by ${numbers.length === 1 ? 'track' : 'tracks'} ${numbers.join(', ')}. Save adds a new track for this row only.`;
         },
 
-        closeTrackForm() { this.trackForm = null; },
+        /** Cancel / Escape: close the form and give the focus back to the row. */
+        closeTrackForm() {
+            const form = this.trackForm;
+            this.trackForm = null;
+            if (form) this.focusRowControl(form.idx, form.mode);
+        },
 
         /** True when the form belongs to row idx of the file in the editor. */
         trackFormShown(idx) {
@@ -4583,7 +4834,7 @@ function vinylApp() {
             const form = this.trackForm;
             if (!form) return;
             const releaseIdx = Number(this.customMapping[form.idx]);
-            const normalizedPosition = String(form.position || '').trim().toUpperCase();
+            const normalizedPosition = this.normalizePosition(form.position);
             let error;
             if (form.mode === 'add' || form.sharedWith?.length) {
                 error = this.addCustomTrack(form.idx, form.position, form.title);
@@ -4592,35 +4843,36 @@ function vinylApp() {
             } else {
                 error = this.renameTrack(releaseIdx, form.title);
             }
+            this.finishTrackForm(form, error);
+        },
+
+        /** Show a form's error and keep it open, or close it and return the focus to its row. */
+        finishTrackForm(form, error) {
             form.error = error;
-            if (!error) this.trackForm = null;
+            if (error) return;
+            this.trackForm = null;
+            this.focusRowControl(form.idx, form.mode);
         },
 
         /** "Rename all N" on a shared track: retitle the shared entry, as before. */
         renameAllSharedTracks() {
             const form = this.trackForm;
             if (!form) return;
-            const error = this.renameTrack(Number(this.customMapping[form.idx]), form.title);
-            form.error = error;
-            if (!error) this.trackForm = null;
+            this.finishTrackForm(form, this.renameTrack(Number(this.customMapping[form.idx]), form.title));
         },
 
         /** Reset the mapped track's title to the Discogs one (edit form). */
         resetTrackTitle() {
             const form = this.trackForm;
             if (!form) return;
-            const error = this.resetRenamedTrack(Number(this.customMapping[form.idx]));
-            form.error = error;
-            if (!error) this.trackForm = null;
+            this.finishTrackForm(form, this.resetRenamedTrack(Number(this.customMapping[form.idx])));
         },
 
         /** Remove the custom track mapped to the form's row (edit form). */
         removeFormTrack() {
             const form = this.trackForm;
             if (!form) return;
-            const error = this.removeCustomTrack(Number(this.customMapping[form.idx]), form.idx);
-            form.error = error;
-            if (!error) this.trackForm = null;
+            this.finishTrackForm(form, this.removeCustomTrack(Number(this.customMapping[form.idx]), form.idx));
         },
 
         /** Swap in a modified deep copy of the release (never mutate the possibly shared object). */
@@ -4632,19 +4884,54 @@ function vinylApp() {
             this.saveWorkspace();
         },
 
-        /** Undo toast for a release edit: puts back the previous release and mapping if nothing replaced the edit since. */
-        offerTrackUndo(message, before, after) {
+        /** The server takes at most MAX_CUSTOM_TRACKS custom and renamed entries: renames count too. */
+        customLimitMessage() {
+            return `Custom and renamed tracks are limited to ${MAX_CUSTOM_TRACKS} per release.`;
+        },
+
+        /** What an Undo of a release edit puts back. */
+        releaseEditSnapshot() {
+            return { fileId: this.currentFileId, release: this.selectedRelease, mapping: [...this.customMapping],
+                reversed: this.trackMappingReversed, sides: [...this.selectedSides] };
+        },
+
+        /**
+         * Undo toast for a release edit.  It puts the previous release back only while that edit is still
+         * the current one (identity as read back: Alpine hands out proxies), else it refuses.  A rename
+         * changes no mapping or sides, so its Undo restores the release alone.  With `restoreMapping` (add,
+         * move, remove: they re-point rows and may add a side) the mapping and the reversed flag come back
+         * only while the same detected tracks still carry exactly the mapping the edit left, else the
+         * mapping is rebuilt for the restored release; the sides only if the user has not picked others.
+         */
+        offerTrackUndo(message, before, { restoreMapping = false } = {}) {
+            const installed = this.selectedRelease;
+            const left = { tracks: this.detectedTracks, count: this.detectedTracks.length,
+                mapping: [...this.customMapping], sides: [...this.selectedSides] };
             this.notifyUndo(message, () => {
-                if (this.selectedRelease !== after) {
+                if (this.selectedRelease !== installed) {
                     this.refuseReleaseUndo();
                     return;
                 }
+                const sidesUnchanged = this.sidesEqualSelection(left.sides);
+                const mappingUnchanged = this.detectedTracks === left.tracks && this.detectedTracks.length === left.count
+                    && this.customMapping.length === left.mapping.length
+                    && this.customMapping.every((mapped, row) => Number(mapped) === left.mapping[row]);
                 this.selectedRelease = before.release;
-                this.customMapping = before.mapping;
-                this.selectedSides = before.sides;
                 this.trackForm = null;
                 this.resetDonors();
-                this.afterReleaseEdit();
+                if (restoreMapping) {
+                    if (sidesUnchanged) this.selectedSides = before.sides;
+                    const sides = this.sideChips.map(chip => chip.side);
+                    const kept = this.selectedSides.filter(side => sides.includes(side));
+                    if (!kept.length || kept.length !== this.selectedSides.length) this.selectedSides = kept.length ? kept : sides;
+                    if (mappingUnchanged) {
+                        this.customMapping = before.mapping;
+                        this.trackMappingReversed = before.reversed;
+                    } else {
+                        this.resetMappingToTargets();
+                    }
+                }
+                this.afterReleaseEdit();   // saves the workspace too
             }, { fileId: before.fileId, type: 'success' });
         },
 
@@ -4666,20 +4953,18 @@ function vinylApp() {
         /** Returns an error message, or '' when row idx now maps to the new custom track. */
         addCustomTrack(idx, positionText, titleText) {
             if (!this.selectedRelease || this.currentLocked || this.analyzing) return 'Not available right now.';
-            const position = String(positionText || '').trim().toUpperCase();
+            const position = this.normalizePosition(positionText);
             const title = String(titleText || '').trim();
-            if (!CUSTOM_POSITION_RE.test(position)) return 'Position needs a side letter and a number, like B5.';
+            if (!POSITION_RE.test(position)) return 'Position needs a side letter and a number, like B5.';
             if (this.releasePositions().has(position)) return `${position} is already on this release.`;
             if (!title) return 'Enter a title.';
             if (title.length > CUSTOM_TITLE_MAX) return `Keep the title under ${CUSTOM_TITLE_MAX} characters.`;
+            if (CONTROL_CHARACTERS.test(title)) return 'The title can\'t contain control characters.';
+            if (this.customTracksPayload(this.selectedRelease).length >= MAX_CUSTOM_TRACKS) return this.customLimitMessage();
 
-            const before = { fileId: this.currentFileId, release: this.selectedRelease,
-                mapping: [...this.customMapping], sides: [...this.selectedSides] };
+            const before = this.releaseEditSnapshot();
             const key = this.positionKey(position);
-            let at = 0;
-            this.selectedRelease.tracks.forEach((t, i) => {
-                if (this.comparePositionKeys(this.positionKey(t.position), key) <= 0) at = i + 1;
-            });
+            const at = this.sortedInsertIndex(this.selectedRelease.tracks, position);
             this.editReleaseCopy(release => release.tracks.splice(at, 0, { position, title, duration: '', custom: true }));
             const mapping = this.customMapping.map(m => (Number(m) >= at ? Number(m) + 1 : Number(m)));
             mapping[idx] = at;
@@ -4689,7 +4974,7 @@ function vinylApp() {
                 this.selectedSides = [...this.selectedSides, key[0]];
             }
             this.afterReleaseEdit();
-            this.offerTrackUndo(`Added ${position} \u00b7 ${title}.`, before, this.selectedRelease);
+            this.offerTrackUndo(`Added ${position} \u00b7 ${title}.`, before, { restoreMapping: true });
             return '';
         },
 
@@ -4700,9 +4985,14 @@ function vinylApp() {
             const title = String(titleText || '').trim();
             if (!title) return 'Enter a title.';
             if (title.length > CUSTOM_TITLE_MAX) return `Keep the title under ${CUSTOM_TITLE_MAX} characters.`;
+            if (CONTROL_CHARACTERS.test(title)) return 'The title can\'t contain control characters.';
             if (title === track.title) return '';
-            const before = { fileId: this.currentFileId, release: this.selectedRelease,
-                mapping: [...this.customMapping], sides: [...this.selectedSides] };
+            if (this.canSplit(track)) return 'Split this index track into its parts to rename a movement.';
+            // The export names each renamed track by its Discogs position; the server refuses shapes it
+            // cannot place, so refuse here rather than fail the export
+            if (!POSITION_RE.test(track.position)) return `Position ${track.position || '(none)'} can't be renamed: it needs a side letter and a number, like B5.`;
+            if (!track.renamed && !track.custom && this.customTracksPayload(this.selectedRelease).length >= MAX_CUSTOM_TRACKS) return this.customLimitMessage();
+            const before = this.releaseEditSnapshot();
             this.editReleaseCopy(release => {
                 const entry = release.tracks[releaseIdx];
                 if (!entry.custom) {
@@ -4713,7 +5003,7 @@ function vinylApp() {
                 entry.title = title;
             });
             this.refreshRegionLabels();
-            this.offerTrackUndo(`Renamed ${track.position} to \u201c${title}\u201d.`, before, this.selectedRelease);
+            this.offerTrackUndo(`Renamed ${track.position} to \u201c${title}\u201d.`, before);
             return '';
         },
 
@@ -4725,24 +5015,21 @@ function vinylApp() {
             const tracks = this.selectedRelease?.tracks || [];
             const track = tracks[releaseIdx];
             if (!track?.custom || this.currentLocked || this.analyzing) return 'Not available right now.';
-            const position = String(positionText || '').trim().toUpperCase();
+            const position = this.normalizePosition(positionText);
             const title = String(titleText || '').trim();
-            if (!CUSTOM_POSITION_RE.test(position)) return 'Position needs a side letter and a number, like B5.';
+            if (!POSITION_RE.test(position)) return 'Position needs a side letter and a number, like B5.';
             const takenByOthers = this.releasePositions();
             takenByOthers.delete(track.position);
             if (takenByOthers.has(position)) return `${position} is already on this release.`;
             if (!title) return 'Enter a title.';
             if (title.length > CUSTOM_TITLE_MAX) return `Keep the title under ${CUSTOM_TITLE_MAX} characters.`;
+            if (CONTROL_CHARACTERS.test(title)) return 'The title can\'t contain control characters.';
 
-            const before = { fileId: this.currentFileId, release: this.selectedRelease,
-                mapping: [...this.customMapping], sides: [...this.selectedSides] };
+            const before = this.releaseEditSnapshot();
             const key = this.positionKey(position);
             // order[newIndex] = oldIndex: the other entries keep their order, this one goes to its sorted place.
             const order = tracks.map((_, i) => i).filter(i => i !== releaseIdx);
-            let at = 0;
-            order.forEach((oldIdx, n) => {
-                if (this.comparePositionKeys(this.positionKey(tracks[oldIdx].position), key) <= 0) at = n + 1;
-            });
+            const at = this.sortedInsertIndex(order.map(oldIdx => tracks[oldIdx]), position);
             order.splice(at, 0, releaseIdx);
             this.editReleaseCopy(release => {
                 const entry = release.tracks[releaseIdx];
@@ -4756,7 +5043,7 @@ function vinylApp() {
             if (!kept.includes(key[0]) && sides.includes(key[0])) kept.push(key[0]);
             this.selectedSides = kept.length ? kept : sides;
             this.afterReleaseEdit();
-            this.offerTrackUndo(`Moved ${track.position} to ${position} \u00b7 ${title}.`, before, this.selectedRelease);
+            this.offerTrackUndo(`Moved ${track.position} to ${position} \u00b7 ${title}.`, before, { restoreMapping: true });
             return '';
         },
 
@@ -4764,8 +5051,7 @@ function vinylApp() {
         resetRenamedTrack(releaseIdx) {
             const track = this.selectedRelease?.tracks?.[releaseIdx];
             if (!track?.renamed || this.currentLocked || this.analyzing) return 'Not available right now.';
-            const before = { fileId: this.currentFileId, release: this.selectedRelease,
-                mapping: [...this.customMapping], sides: [...this.selectedSides] };
+            const before = this.releaseEditSnapshot();
             this.editReleaseCopy(release => {
                 const entry = release.tracks[releaseIdx];
                 entry.title = entry.originalTitle;
@@ -4773,7 +5059,7 @@ function vinylApp() {
                 delete entry.renamed;
             });
             this.refreshRegionLabels();
-            this.offerTrackUndo(`${track.position} is back to \u201c${track.originalTitle}\u201d.`, before, this.selectedRelease);
+            this.offerTrackUndo(`${track.position} is back to \u201c${track.originalTitle}\u201d.`, before);
             return '';
         },
 
@@ -4784,8 +5070,7 @@ function vinylApp() {
             const others = this.customMapping.some((m, i) => i !== idx && Number(m) === releaseIdx &&
                 !this.detectedTracks[i]?.ignored);
             if (others) return `Another track is mapped to ${track.position}. Map it elsewhere first.`;
-            const before = { fileId: this.currentFileId, release: this.selectedRelease,
-                mapping: [...this.customMapping], sides: [...this.selectedSides] };
+            const before = this.releaseEditSnapshot();
             this.editReleaseCopy(release => release.tracks.splice(releaseIdx, 1));
             this.customMapping = this.customMapping.map(m =>
                 Number(m) === releaseIdx ? Math.max(releaseIdx - 1, 0) : Number(m) > releaseIdx ? Number(m) - 1 : Number(m));
@@ -4793,12 +5078,12 @@ function vinylApp() {
             const kept = this.selectedSides.filter(side => sides.includes(side));
             this.selectedSides = kept.length ? kept : sides;
             this.afterReleaseEdit();
-            this.offerTrackUndo(`Removed ${track.position} \u00b7 ${track.title}.`, before, this.selectedRelease);
+            this.offerTrackUndo(`Removed ${track.position} \u00b7 ${track.title}.`, before, { restoreMapping: true });
             return '';
         },
 
         /** What the export needs to rebuild the custom and renamed entries: [{position, title}], one per position. */
-        customTracksPayload(release) {
+        customTracksPayload(release = this.selectedRelease) {
             const seen = new Set();
             const out = [];
             for (const t of release?.tracks || []) {
@@ -5989,6 +6274,7 @@ function vinylApp() {
         toggleTrackIgnored(track) {
             if (this.analyzing) return;
             track.ignored = !track.ignored;
+            this.trackForm = null;   // its "also used by" list counts only rows that are not ignored
 
             const idx = this.detectedTracks.indexOf(track);
             if (this.waveformRegions) {
@@ -7155,7 +7441,7 @@ function vinylApp() {
                     body: JSON.stringify({ job_id: jobId, files: items.map(item => item.request) }) });
                 if (!response.ok) {
                     const data = await response.json().catch(() => ({}));
-                    const error = data.detail || `Album export rejected (HTTP ${response.status}).`;
+                    const error = this.detailText(data.detail) || `Album export rejected (HTTP ${response.status}).`;
                     for (const item of items) this.failExport(item.fileId, error);
                     this.isProcessing = false;
                     return items.map(item => ({ fileId: item.fileId, filename: item.filename, status: 'error', error }));
@@ -7281,7 +7567,7 @@ function vinylApp() {
                 if (!response.ok) {
                     const data = await response.json().catch(() => ({}));
                     if (this._activeExportFileId === fileId && attempt === this._exportAttempt) {
-                        this.failExport(fileId, data.detail || `Export rejected (HTTP ${response.status}).`);
+                        this.failExport(fileId, this.detailText(data.detail) || `Export rejected (HTTP ${response.status}).`);
                     }
                     return;
                 }
@@ -7334,6 +7620,7 @@ function vinylApp() {
                     if (!response.ok) return;
                     const job = await response.json();
                     if (token !== this._processPollToken || job.file_id !== fileId) return;
+                    this.surfaceJobWarnings(job);   // also those a later message replaced before this poll
                     if (job.status === 'processing') this.exportProgress(fileId, job.progress || 0.1, job.message);
                     if (job.status === 'complete') this.completeExport(fileId, job.tracks || []);
                     if (job.status === 'error') this.failExport(fileId, job.error || 'Unknown export error');

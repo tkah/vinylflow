@@ -71,7 +71,7 @@ def test_album_gain_measurement_uses_per_track_chains(tmp_path, source_wav, ffmp
     assert len(measure) == 1
     graph = measure[0][measure[0].index("-filter_complex") + 1]
     assert DECLICK_PRESETS["light"] in graph and DECLICK_PRESETS["strong"] in graph
-    assert "[2:a]anull[s2]" in graph and "concat=n=3" in graph
+    assert "[2:a]anull,atrim=" in graph and "concat=n=3" in graph   # an unfiltered range is cut like the export cuts it
     assert measure[0].count("-ss") == 3                       # one seeked input per track
     # and the exports got the same per-track chains plus the single album gain
     extract = [af_of(c) for c in ffmpeg_spy if "-ss" in c and "ebur128" not in " ".join(c)]

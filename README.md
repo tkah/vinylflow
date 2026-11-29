@@ -323,7 +323,7 @@ any mismatch. Their other processing settings can differ.
 
 **Shared album loudness:** when Album gain is on, the group receives one gain measured from all
 selected audio after each recording's cleanup filters. This preserves level differences between
-discs, targets −14 LUFS, and limits gain using the strongest native true peak (−1 dBTP ceiling).
+discs, targets about −14 LUFS, and limits gain using the strongest native true peak (a −1 dBTP ceiling, approximate: the measurement is rounded to 0.1 dB and dither follows the gain).
 ReplayGain uses the finished files: album tags match across the group, and each track keeps its own
 track gain/peak. Different output formats form separate groups. Changing one recording makes the
 shared group ready again so its gain and tags can be recalculated together. **Process & Save** on a

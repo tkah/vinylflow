@@ -234,6 +234,12 @@
         .track-btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .track-btn-on { background-color: #5E5E5A; color: #FFFFFF; }
         .track-btn-on:hover:not(:disabled) { background-color: #3D3D3D; }
+        /* Buttons in the inline track form, which sits on the page background (#F0EFEB, the same as .track-btn):
+           a 1px #6B6B67 border (4.5:1 on it) keeps them visible, and they share the focus ring. */
+        .track-form-btn { padding: 0.375rem 0.75rem; border-radius: 0.5rem; font-size: 0.875rem; border: 1px solid #6B6B67; }
+        .track-form-btn.btn-danger { color: #FFFFFF; }
+        .track-form-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .track-form-btn:focus-visible { outline: 2px solid #1E1E1E; outline-offset: 2px; }
         .track-btn:focus-visible, .track-field:focus-visible, .play-btn:focus-visible {
             outline: 2px solid #1E1E1E;
             outline-offset: 2px;
@@ -558,7 +564,7 @@
                             <input type="checkbox" x-model="config.album_gain" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
                             Album gain by default
                         </label>
-                        <p class="text-xs mt-1" style="color: #8A8A86;">Raises or lowers the whole album by one amount to a standard loudness (&minus;14 LUFS), keeping the differences between songs. Never pushes peaks above &minus;1 dBTP.</p>
+                        <p class="text-xs mt-1" style="color: #8A8A86;">Raises or lowers the whole album by one amount to a standard loudness (about &minus;14 LUFS), keeping the differences between songs. Keeps peaks at about &minus;1 dBTP or below.</p>
                     </div>
                     <div>
                         <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
@@ -929,7 +935,7 @@
 
                 <!-- Shortcut: reuse the release chosen for another queued file (e.g. disc 2 of a 2xLP) -->
                 <template x-for="sc in sameReleaseShortcuts" :key="sc.fileId">
-                    <button type="button" @click="selectRelease(sc.release)" :disabled="analyzing || currentLocked"
+                    <button type="button" @click="selectSameRelease(sc)" :disabled="analyzing || currentLocked"
                             class="mb-3 mr-2 px-4 py-2 rounded-lg border-2 text-sm text-left hover:bg-page"
                             style="border-color: #E5A100; color: #3D3D3D;" :class="{'opacity-60 cursor-not-allowed': analyzing}">
                         Use same release as <span class="font-semibold" x-text="sc.filename"></span>:
@@ -1423,13 +1429,13 @@
                                             <fieldset :disabled="currentLocked" class="contents">
                                             <template x-if="selectedRelease">
                                                 <div class="flex items-center gap-1">
-                                                    <select @change="onMappingSelect(idx, $event.target)" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}" :title="mappedTrack(idx) ? trackOptionLabel(mappedTrack(idx)) : ''" aria-label="Discogs track for this track" class="track-field w-full min-w-0 px-2 py-1.5 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;">
+                                                    <select :id="`map-select-${idx}`" @change="onMappingSelect(idx, $event.target)" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}" :title="mappedTrack(idx) ? trackOptionLabel(mappedTrack(idx)) : ''" aria-label="Discogs track for this track" class="track-field w-full min-w-0 px-2 py-1.5 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;">
                                                         <template x-for="(dt, dtIdx) in (selectedRelease?.tracks || [])" :key="dtIdx">
                                                             <option :value="dtIdx" :selected="dtIdx === Number(customMapping[idx])" x-text="trackOptionLabel(dt)"></option>
                                                         </template>
                                                         <option value="custom" :disabled="currentLocked">➕ Custom track…</option>
                                                     </select>
-                                                    <button type="button" @click="openTrackForm(idx, 'edit')" :disabled="currentLocked || analyzing || !mappedTrack(idx)"
+                                                    <button type="button" :id="`rename-track-${idx}`" @click="openTrackForm(idx, 'edit')" :disabled="currentLocked || analyzing || !mappedTrack(idx)"
                                                             class="track-btn shrink-0"
                                                             :aria-expanded="trackFormShown(idx) && trackForm.mode === 'edit'"
                                                             data-testid="rename-track" title="Rename this track (or remove a custom one)" aria-label="Rename this track">✏️</button>
@@ -1488,27 +1494,29 @@
                                                 <div class="grid gap-3" style="grid-template-columns: 7rem 1fr;">
                                                     <div>
                                                         <label class="block text-xs font-medium text-secondary mb-1" :for="`tf-pos-${idx}`">Position</label>
-                                                        <input :id="`tf-pos-${idx}`" type="text" x-model="trackForm.position" :disabled="trackFormPositionLocked()" maxlength="8" autocomplete="off"
+                                                        <input :id="`tf-pos-${idx}`" type="text" x-model="trackForm.position" :disabled="trackFormPositionLocked()" maxlength="12" autocomplete="off"
+                                                               :aria-invalid="trackForm.error ? 'true' : null" :aria-describedby="trackForm.error ? `tf-error-${idx}` : null"
                                                                class="w-full px-3 py-2 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;" data-testid="track-form-position">
                                                     </div>
                                                     <div>
                                                         <label class="block text-xs font-medium text-secondary mb-1" :for="`tf-title-${idx}`">Title</label>
                                                         <input :id="`tf-title-${idx}`" type="text" x-model="trackForm.title" maxlength="200" autocomplete="off"
+                                                               :aria-invalid="trackForm.error ? 'true' : null" :aria-describedby="trackForm.error ? `tf-error-${idx}` : null"
                                                                class="w-full px-3 py-2 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;" data-testid="track-form-title">
                                                     </div>
                                                 </div>
-                                                <p x-show="trackForm.error" x-cloak role="alert" class="mt-2 text-sm" style="color: #B3261E;" x-text="trackForm.error" data-testid="track-form-error"></p>
+                                                <p x-show="trackForm.error" x-cloak role="alert" :id="`tf-error-${idx}`" class="mt-2 text-sm" style="color: #B3261E;" x-text="trackForm.error" data-testid="track-form-error"></p>
                                                 <div class="mt-3 flex flex-wrap gap-2">
                                                     <button type="submit" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}" class="px-3 py-1.5 btn-primary rounded-lg text-sm font-semibold" x-text="trackForm.mode === 'add' ? 'Add' : 'Save'"></button>
                                                     <button type="button" x-show="trackForm.mode === 'edit' && trackForm.sharedWith?.length" @click="renameAllSharedTracks()" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}"
-                                                            class="px-3 py-1.5 rounded-lg text-sm text-primary focus-primary" style="background-color: #F0EFEB;"
+                                                            class="track-form-btn track-btn"
                                                             x-text="`Rename all ${trackForm.sharedWith.length + 1}`" data-testid="rename-all-shared"></button>
-                                                    <button type="button" @click="closeTrackForm()" class="px-3 py-1.5 rounded-lg text-sm text-primary" style="background-color: #F0EFEB;">Cancel</button>
+                                                    <button type="button" @click="closeTrackForm()" class="track-form-btn track-btn">Cancel</button>
                                                     <button type="button" x-show="trackForm.mode === 'edit' && mappedTrack(idx)?.renamed" @click="resetTrackTitle()" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}"
-                                                            class="px-3 py-1.5 rounded-lg text-sm text-primary" style="background-color: #F0EFEB;"
+                                                            class="track-form-btn track-btn"
                                                             x-text="`Reset to “${mappedTrack(idx)?.originalTitle}”`"></button>
                                                     <button type="button" x-show="trackForm.mode === 'edit' && mappedTrack(idx)?.custom" @click="removeFormTrack()" :disabled="analyzing" :class="{'opacity-60 cursor-not-allowed': analyzing}"
-                                                            class="px-3 py-1.5 btn-danger rounded-lg text-sm">Remove custom track</button>
+                                                            class="track-form-btn btn-danger">Remove custom track</button>
                                                 </div>
                                             </div>
                                         </template>
@@ -1638,7 +1646,7 @@
                                         :class="!albumGain ? 'hover:bg-card' : ''">
                                     Album gain
                                 </button>
-                                <p class="mt-2 text-xs text-muted">Raises or lowers the whole album by one amount to a standard loudness (&minus;14 LUFS), keeping the differences between songs. Never pushes peaks above &minus;1 dBTP.</p>
+                                <p class="mt-2 text-xs text-muted">Raises or lowers the whole album by one amount to a standard loudness (about &minus;14 LUFS), keeping the differences between songs. Keeps peaks at about &minus;1 dBTP or below.</p>
                             </div>
 
                             <p class="mt-1 text-xs text-secondary">Process all ready shares album measurements with matching recordings. Single-file export and Test on one track use this recording only.</p>

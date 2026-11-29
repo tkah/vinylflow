@@ -592,6 +592,8 @@ def format_replaygain_peak(true_peak_dbtp: float) -> str:
     return "%.6f" % (10 ** (true_peak_dbtp / 20.0))
 
 
+# Not used for measuring any more (an aselect keeps or drops whole decoder frames); kept as the
+# independent reference some tests compare the exact per-range measurement against.
 def _aselect_ranges_filter(ranges: List[Tuple[float, float]]) -> str:
     expr = "+".join(f"between(t,{a:.6f},{b:.6f})" for a, b in ranges)
     return f"aselect='{expr}',asetpts=N/SR/TB"
@@ -952,19 +954,17 @@ class AudioProcessor:
         Each range is ``(start, end)`` or ``(start, end, declick)``; the third
         element (None = ``declick``) is that range's click-removal strength, so
         the measurement matches per-track export chains.  Integrated loudness is
-        measured on the concatenation (never averaged)."""
+        measured on the concatenation (never averaged).
+
+        One streaming ffmpeg pass over one seeked input per range, each cut exactly as
+        ``extract_track`` cuts it with album gain on (a gain counts as processing, so the export
+        reads a padded window and trims it sample-exactly), with the clean-up chain between;
+        only an unprobeable source falls back to the plain ``-ss``/``-t`` cut, as the export
+        does.  Never ``aselect``: it keeps or drops whole decoder frames, so audio next to a
+        range's edge leaked into the measurement."""
         if not ranges:
             return None
         norm = [(r[0], r[1], (r[2] if len(r) > 2 and r[2] else declick)) for r in ranges]
-        if len({d for _, _, d in norm}) == 1 and not build_export_filters(
-            rumble, norm[0][2], None, hum=hum, hiss=hiss, noise=noise
-        ):
-            # No filters at all: a single aselect pass over one input.
-            chain = _aselect_ranges_filter([(a, b) for a, b, _ in norm])
-            chain += ",ebur128=peak=true:framelog=quiet"
-            return self._measure(["-hide_banner", "-nostats", "-i", str(input_file), "-af", chain])
-        # Filters present: filter each range on its own (padded, then trimmed)
-        # so no filter ever runs across a junction between ranges.
         return self._measure_ranges_concat(input_file, norm, rumble, hum, hiss, noise)
 
     def _measure_ranges_concat(
@@ -981,15 +981,14 @@ class AudioProcessor:
         args = ["-hide_banner", "-nostats"]
         parts = []
         for i, (start, end, declick) in enumerate(ranges):
-            chain = build_export_filters(rumble, declick, None, hum=hum, hiss=hiss, noise=noise)
-            window = self.padded_cut(input_file, start, end) if chain else None
+            chain = build_export_filters(rumble, declick, None, hum=hum, hiss=hiss, noise=noise) or "anull"
+            window = self.padded_cut(input_file, start, end)
             if window:
                 seek_s, read_dur, t0, t1 = window
                 args += seek_args(seek_s, read_dur) + ["-i", str(input_file)]
                 chain = f"{chain},{trim_filter(t0, t1)}"
-            else:
-                args += ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}", "-i", str(input_file)]
-                chain = chain or "anull"
+            else:  # source can't be probed: unpadded, as extract_track falls back too
+                args += ["-ss", str(start), "-t", str(end - start), "-i", str(input_file)]
             parts.append(f"[{i}:a]{chain}[s{i}]")
         joined = "".join(f"[s{i}]" for i in range(len(ranges)))
         graph = (
@@ -1034,13 +1033,14 @@ class AudioProcessor:
                 declick = bounds[2] if len(bounds) > 2 and bounds[2] else source.declick
                 chain = build_export_filters(source.rumble, declick, None, hum=source.hum,
                                              hiss=source.hiss, noise=source.noise)
-                if chain:
-                    seek, duration, first, last = self.padded_cut(source.path, start, end)
+                window = self.padded_cut(source.path, start, end)
+                if window:  # cut like extract_track does with album gain on: padded window, exact trim
+                    seek, duration, first, last = window
                     args += seek_args(seek, duration) + ["-i", str(source.path)]
-                    chain += f",{trim_filter(first, last)}"
-                else:
-                    args += ["-ss", f"{start:.6f}", "-t", f"{end-start:.6f}", "-i", str(source.path)]
-                    chain = "asetpts=PTS-STARTPTS"
+                    chain = f"{chain or 'anull'},{trim_filter(first, last)}"
+                else:  # unprobeable source: the export falls back to the plain cut too
+                    args += ["-ss", str(start), "-t", str(end - start), "-i", str(source.path)]
+                    chain = chain or "asetpts=PTS-STARTPTS"
                 index = len(parts)
                 resample = "" if uniform else f",aresample={common_rate}"
                 parts.append(f"[{index}:a]{chain}{resample},{_measure_layout(count, all_mono)}[s{index}]")

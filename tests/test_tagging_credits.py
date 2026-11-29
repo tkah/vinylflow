@@ -302,7 +302,7 @@ def test_split_suite_parts_keep_their_own_credits_and_the_umbrella_gets_all():
     ))
     handler = MetadataHandler(discogs_token="", user_agent="")
     split = ["B3", "B4", "B5", "B6"]
-    performers = {p: handler._build_tag_set(FakeTrack(p), release, None, "vinyl", split).performers for p in split[1:]}
+    performers = {p: handler._build_tag_set(FakeTrack(p), release, None, "vinyl", split, split_works=["B4"]).performers for p in split[1:]}
     assert performers == {
         "B4": (("Fournier", "Cello"),),
         "B5": (("Kempff", "Piano"), ("Fournier", "Cello")),

@@ -6,6 +6,7 @@ Manages release searches, track mapping, and file tagging for FLAC, MP3, and AIF
 """
 
 import copy
+import logging
 import re
 import threading
 import time
@@ -46,6 +47,51 @@ from release_credits import (
 )
 from album_description import DIGITIZED_COMMENT, AlbumDescriptions
 from track_matching import match_tracklists, parse_duration
+
+
+logger = logging.getLogger(__name__)
+
+# requests' ``timeout=(connect, read)``.  The read timeout applies per socket read, so a slow reply
+# that keeps making progress is never cut; only a stalled connection is.
+DISCOGS_CONNECT_TIMEOUT_S = 10
+DISCOGS_READ_TIMEOUT_S = 30
+
+
+class TimeoutRequestsFetcher(discogs_client.fetchers.Fetcher):
+    """discogs_client fetcher that gives every request a timeout.
+
+    discogs_client 2.3.0 calls ``requests.request`` without one, so a stalled Discogs connection would
+    hang the worker thread forever (search, release fetch, lazy attribute fetches, donor lookups).
+    The library has no timeout option, so ``make_discogs_client`` swaps this in for the client's
+    private ``_fetcher``.  Re-check both on a discogs_client upgrade.  A timeout raises
+    ``requests.exceptions.Timeout``, handled like any other connection failure.
+    """
+
+    def __init__(self, user_token=None):
+        self.user_token = user_token
+
+    def fetch(self, client, method, url, data=None, headers=None, json=True):
+        # Same request as the library: its Client uses the token fetcher whenever user_token is not
+        # None (so "" is sent as ?token=), else the plain one; plus the timeout.
+        params = {"token": self.user_token} if self.user_token is not None else None
+        resp = requests.request(
+            method, url, params=params, data=data, headers=headers,
+            timeout=(DISCOGS_CONNECT_TIMEOUT_S, DISCOGS_READ_TIMEOUT_S),
+        )
+        return resp.content, resp.status_code
+
+
+def make_discogs_client(user_agent: str, user_token: str):
+    """A ``discogs_client.Client`` whose requests time out (see ``TimeoutRequestsFetcher``).
+
+    If the library no longer has the ``_fetcher`` attribute, warn and return the client unchanged.
+    """
+    client = discogs_client.Client(user_agent, user_token=user_token)
+    if not hasattr(client, "_fetcher"):
+        logger.warning("discogs_client has no _fetcher attribute: Discogs requests run without a timeout")
+        return client
+    client._fetcher = TimeoutRequestsFetcher(user_token)
+    return client
 
 
 @dataclass(frozen=True)
@@ -93,6 +139,11 @@ class ReleaseNotFound(Exception):
     """Discogs answered that the release does not exist (HTTP 404)."""
 
 
+# A lettered vinyl position a part may have: side letters + number, optionally a sub-index
+# ("A2", "B4a", "B4.a", "B4-a", "B4.1", "B4-2").
+PART_POSITION_PATTERN = re.compile(r"^[A-Z]+\d+(?:[.\-]?[a-z]+|[.\-]\d+)?$")
+
+
 class DiscogsTrack:
     """Represents a track from Discogs release."""
 
@@ -123,10 +174,12 @@ class DiscogsTrack:
         """
         self.position = position
         self.parts = list(parts or [])
+        self.shares_position = False  # a part position is also another track's (set by DiscogsRelease)
         self.work: Optional[str] = None
         # True when ``credits`` were already resolved against another release's credits
         # (with_borrowed_work): the primary release's own credits must not be added.
         self.credits_resolved = False
+        self.custom = False  # added by the user (``with_custom_tracks``), not listed on Discogs
         self.raw_position = raw_position or position
         self.artist = artist
         self.artist_names = tuple(artist_names)
@@ -134,6 +187,16 @@ class DiscogsTrack:
         self.title = title
         self.duration_str = duration
         self.duration_seconds = self._parse_duration(duration)
+
+    @property
+    def splittable(self) -> bool:
+        """An umbrella (index) track can be split into parts only when every part has a lettered
+        vinyl position (numeric or empty ones cannot be numbered, sided or named), the positions
+        are distinct, and none is another track's position on the release (``shares_position``,
+        set by the release): duplicates would give two rows and files the same name."""
+        positions = [(p.get("position") or "").strip() for p in self.parts]
+        return (bool(positions) and all(PART_POSITION_PATTERN.match(p) for p in positions)
+                and len(set(positions)) == len(positions) and not self.shares_position)
 
     def _parse_duration(self, duration_str: str) -> Optional[float]:
         """Parse duration string to seconds."""
@@ -294,6 +357,14 @@ class DiscogsRelease:
                 return (m.group(1), int(m.group(2)), int(sub_m.group(1)) if sub_m else 0)
             tracks.sort(key=_pos_sort_key)
 
+        for umbrella in tracks:
+            if umbrella.parts:
+                others = set()
+                for other in tracks:
+                    if other is not umbrella:
+                        others.add(other.position.strip())
+                        others.update(p["position"] for p in other.parts)
+                umbrella.shares_position = any(p["position"] in others for p in umbrella.parts)
         return tracks
 
     @staticmethod
@@ -303,7 +374,7 @@ class DiscogsRelease:
         if subs is None and sub_attr:
             subs = [getattr(t, "data", None) or {"position": getattr(t, "position", ""),
                     "title": getattr(t, "title", ""), "duration": getattr(t, "duration", "")} for t in sub_attr]
-        parts = [{"position": str(t.get("position") or ""), "title": str(t.get("title") or ""),
+        parts = [{"position": str(t.get("position") or "").strip(), "title": str(t.get("title") or ""),
                   "duration": str(t.get("duration") or "")} for t in subs or [] if isinstance(t, dict)]
         positioned = [p for p in parts if p["position"]]
         if not positioned:
@@ -339,23 +410,33 @@ def position_sort_key(position: str):
     return (m.group(1), int(m.group(2)), int(m.group(3) or 0))
 
 
-def with_custom_tracks(release: DiscogsRelease, custom_tracks) -> DiscogsRelease:
+def with_custom_tracks(release: DiscogsRelease, custom_tracks, split_works=()) -> DiscogsRelease:
     """A per-job copy of ``release`` with the user's own tracks and renames applied.
 
     ``custom_tracks`` is ``[(position, title), ...]``.  A position the release already has
     gets the new title (duration, credits, artist and parts are kept; a part of an index
     track is renamed inside a copy of its umbrella); any other position becomes a new
-    ``DiscogsTrack`` inserted in side/number order, credited to the release artist.
-    The release is cached and shared between jobs, so it is never mutated.
+    ``DiscogsTrack`` inserted in side/number order, credited to the release artist (none on a
+    compilation, where "Various" is no artist).  A position inside the parts of an index track the
+    user split (and that can be split) renames that part; for any other work it is a new track,
+    which sorts before or after the whole work, never inside it.  An umbrella shares its first part's position:
+    that position means the part only for a splittable umbrella listed in ``split_works`` (as in
+    ``_find_discogs_track``), else the whole work.  The release is cached and shared between
+    jobs, so it is never mutated.
     """
+    split = set(split_works or [])
     result = copy.copy(release)
     tracks = list(release.tracks)
     for position, title in custom_tracks:
-        top = next((i for i, t in enumerate(tracks) if t.position == position), None)
+        top = next((i for i, t in enumerate(tracks)
+                   if t.position == position and not (t.position in split and t.splittable)), None)
         part_owner = None
         if top is None:
+            # Only the parts of a work the user split are rows the client shows (a hidden part of a
+            # work that cannot be split must not be retitled by a custom track at its position)
             part_owner = next((i for i, t in enumerate(tracks)
-                               if any(p.get("position") == position for p in t.parts)), None)
+                               if t.position in split and t.splittable
+                               and any(p.get("position") == position for p in t.parts)), None)
         if top is not None:
             tracks[top] = copy.copy(tracks[top])
             tracks[top].title = title
@@ -370,7 +451,9 @@ def with_custom_tracks(release: DiscogsRelease, custom_tracks) -> DiscogsRelease
             for i, t in enumerate(tracks):
                 if position_sort_key(t.position) <= key:
                     at = i + 1
-            tracks.insert(at, DiscogsTrack(position, title, artist=release.artist))
+            new_track = DiscogsTrack(position, title, artist="" if release.various_artists else release.artist)
+            new_track.custom = True
+            tracks.insert(at, new_track)
     result.tracks = tracks
     return result
 
@@ -493,7 +576,7 @@ class MetadataHandler:
         """
         self.discogs_token = discogs_token
         self.discogs_user_agent = user_agent
-        self.client = discogs_client.Client(user_agent, user_token=discogs_token)
+        self.client = make_discogs_client(user_agent, discogs_token)
         self.last_request_time = 0
         self.min_request_interval = 1.0  # Rate limiting: max 1 req/sec
         self._rate_limit_lock = threading.Lock()
@@ -526,7 +609,7 @@ class MetadataHandler:
         """
         self.discogs_token = discogs_token
         self.discogs_user_agent = user_agent
-        self.client = discogs_client.Client(user_agent, user_token=discogs_token)
+        self.client = make_discogs_client(user_agent, discogs_token)
         self.last_request_time = 0
         with self._release_cache_lock:
             self._release_cache.clear()
@@ -836,7 +919,15 @@ class MetadataHandler:
                 if fetches >= max_fetches:
                     continue
                 fetches += 1
-            donor = self.get_release_by_id(vid)
+            try:
+                donor = self._load_release(vid)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                # Discogs is unreachable or stalled: the other candidates would each wait out the
+                # timeout too, so end the lookup (a 502, nothing cached) instead of skipping this one.
+                raise
+            except Exception as e:  # same per-candidate handling as get_release_by_id
+                print(f"Failed to fetch release {vid}: {e}")
+                donor = None
             if not is_cached:
                 notify(fetches, len(donors))
             if donor is None:
@@ -974,6 +1065,7 @@ class MetadataHandler:
         job_positions: Optional[List[str]] = None,
         prefix_part_titles: bool = True,
         comment: Optional[str] = None,
+        split_works: Optional[List[str]] = None,
     ) -> bool:
         """
         Write metadata tags to an audio file.
@@ -997,11 +1089,14 @@ class MetadataHandler:
             True if successful
         """
         if output_format == "flac":
-            return self._tag_flac(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment)
+            return self._tag_flac(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment,
+                                 **self._split_kwargs(split_works))
         elif output_format == "mp3":
-            return self._tag_mp3(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment)
+            return self._tag_mp3(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment,
+                                 **self._split_kwargs(split_works))
         elif output_format == "aiff":
-            return self._tag_aiff(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment)
+            return self._tag_aiff(file_path, track, release, cover_data, track_numbering, job_positions, prefix_part_titles, comment,
+                                 **self._split_kwargs(split_works))
         else:
             print(f"Unsupported output format for tagging: {output_format}")
             return False
@@ -1018,23 +1113,23 @@ class MetadataHandler:
             return part_title or umbrella_title
         return f"{umbrella_title}: {part_title}" if part_title else umbrella_title
 
-    def _find_discogs_track(self, track, release, job_positions=None, prefix_part_titles=True):
+    def _find_discogs_track(self, track, release, job_positions=None, prefix_part_titles=True, split_works=None):
         """Find the Discogs track matching a vinyl_number.
 
         A position inside an umbrella (index) track's parts resolves to a
         DiscogsTrack for that part ("Work: Movement"; artist and credits are the
         umbrella's, ``work`` names the umbrella).  The umbrella shares its first
-        part's position, so when the job also exports another of its parts (the
-        user split it, as ``_release_positions`` counts it) that position is the part.
+        part's position, so that position is the part only for an umbrella listed in
+        ``split_works`` (the positions of the works the user split; the client says
+        so, it is never inferred from what the job exports), else the whole work.
         """
-        exported = set(job_positions or [])
+        split = set(split_works or [])
         for dt in release.tracks:
-            if dt.position == track.vinyl_number:
-                parts = [p.get("position") for p in getattr(dt, "parts", None) or []]
-                if not any(p in exported and p != dt.position for p in parts):
-                    return dt
-                break
+            if dt.position == track.vinyl_number and not (dt.position in split and dt.splittable):
+                return dt
         for dt in release.tracks:
+            if dt.position not in split or not dt.splittable:
+                continue
             for part in getattr(dt, "parts", None) or []:
                 if part.get("position") == track.vinyl_number:
                     found = DiscogsTrack(
@@ -1077,15 +1172,14 @@ class MetadataHandler:
         return str(disc_num), str(seq)
 
     @staticmethod
-    def _release_positions(release, processed_positions) -> List[str]:
-        """The release's positions for numbering; an umbrella (index) track counts as
-        its parts when the job exports any of them (unfolded), else as itself."""
-        exported = set(processed_positions or [])
+    def _release_positions(release, split_works=None) -> List[str]:
+        """The release's positions for numbering; an umbrella (index) track the user split
+        (listed in ``split_works``) counts as its parts, any other track as itself."""
+        split = set(split_works or [])
         found = []
         for t in release.tracks:
             parts = [p["position"] for p in getattr(t, "parts", None) or [] if p.get("position")]
-            unfolded = any(p in exported and p != t.position for p in parts)
-            found += parts if unfolded else [t.position]
+            found += parts if t.position in split and t.splittable else [t.position]
         return found
 
     @staticmethod
@@ -1182,10 +1276,11 @@ class MetadataHandler:
         processed_positions: Optional[List[str]] = None,
         prefix_part_titles: bool = True,
         comment: Optional[str] = None,
+        split_works: Optional[List[str]] = None,
     ) -> Optional[TagSet]:
         """Compute the TagSet for one track.  Returns None if the Discogs
         track lookup fails — caller treats that as a tag-write failure."""
-        discogs_track = self._find_discogs_track(track, release, processed_positions, prefix_part_titles)
+        discogs_track = self._find_discogs_track(track, release, processed_positions, prefix_part_titles, split_works)
         if discogs_track is None:
             return None
 
@@ -1195,7 +1290,7 @@ class MetadataHandler:
             # a side recorded and exported on its own still continues where side A ends; a
             # track left out leaves a gap rather than two files claiming the same number.
             positions = self._sort_positions(
-                list(processed_positions or []) + self._release_positions(release, processed_positions)
+                list(processed_positions or []) + self._release_positions(release, split_works)
             )
             disc_str, track_str = self._sequential_disc_per_lp(track.vinyl_number, positions)
             if disc_str is None:
@@ -1213,7 +1308,9 @@ class MetadataHandler:
         various = getattr(release, "various_artists", False)
         artist = release.artist
         if various:
-            artist = getattr(discogs_track, "artist", "") or release.artist
+            artist = getattr(discogs_track, "artist", "")
+            if not artist and not getattr(discogs_track, "custom", False):
+                artist = release.artist
         album_artist = VARIOUS_ARTISTS if various else release.artist
 
         classical = {}
@@ -1244,7 +1341,8 @@ class MetadataHandler:
 
     def _apply_vorbis(self, audio: FLAC, tags: TagSet) -> None:
         """Write a TagSet to a FLAC file using Vorbis comments."""
-        audio["ARTIST"] = tags.artist
+        if tags.artist:
+            audio["ARTIST"] = tags.artist
         if tags.album_artist:
             audio["ALBUMARTIST"] = tags.album_artist
         audio["ALBUM"] = tags.album
@@ -1287,7 +1385,8 @@ class MetadataHandler:
     def _apply_id3(self, audio, tags: TagSet) -> None:
         """Write a TagSet to an ID3v2-tagged file (MP3 or AIFF)."""
         audio.tags["TIT2"] = TIT2(encoding=3, text=tags.title)
-        audio.tags["TPE1"] = TPE1(encoding=3, text=tags.artist)
+        if tags.artist:
+            audio.tags["TPE1"] = TPE1(encoding=3, text=tags.artist)
         audio.tags["TALB"] = TALB(encoding=3, text=tags.album)
         if tags.album_artist:
             audio.tags["TPE2"] = TPE2(encoding=3, text=tags.album_artist)
@@ -1376,6 +1475,12 @@ class MetadataHandler:
             return False
 
     @staticmethod
+    def _split_kwargs(split_works) -> dict:
+        """``split_works=`` only when some work is split, so the default call stays unchanged
+        (existing test doubles have fixed signatures)."""
+        return {"split_works": list(split_works)} if split_works else {}
+
+    @staticmethod
     def _comment_kwargs(comment: Optional[str]) -> dict:
         """``comment=`` only when set, so the default call to ``_build_tag_set`` stays unchanged
         (existing test doubles of it have a fixed positional signature)."""
@@ -1391,10 +1496,11 @@ class MetadataHandler:
         job_positions: Optional[List[str]] = None,
         prefix_part_titles: bool = True,
         comment: Optional[str] = None,
+        split_works: Optional[List[str]] = None,
     ) -> bool:
         tags = self._build_tag_set(
             track, release, cover_data, track_numbering, job_positions, prefix_part_titles,
-            **self._comment_kwargs(comment),
+            **self._comment_kwargs(comment), **self._split_kwargs(split_works),
         )
         if tags is None:
             return False
@@ -1420,6 +1526,7 @@ class MetadataHandler:
         job_positions: Optional[List[str]] = None,
         prefix_part_titles: bool = True,
         comment: Optional[str] = None,
+        split_works: Optional[List[str]] = None,
     ) -> bool:
         """Shared ID3 tagger used by ``_tag_mp3`` and ``_tag_aiff``.
 
@@ -1428,7 +1535,7 @@ class MetadataHandler:
         """
         tags = self._build_tag_set(
             track, release, cover_data, track_numbering, job_positions, prefix_part_titles,
-            **self._comment_kwargs(comment),
+            **self._comment_kwargs(comment), **self._split_kwargs(split_works),
         )
         if tags is None:
             return False
@@ -1446,17 +1553,17 @@ class MetadataHandler:
             return False
 
     def _tag_mp3(self, file_path, track, release, cover_data=None, track_numbering=DEFAULT_TRACK_NUMBERING,
-                 job_positions=None, prefix_part_titles=True, comment=None):
+                 job_positions=None, prefix_part_titles=True, comment=None, split_works=None):
         return self._tag_id3_format(
             file_path, track, release, cover_data, lambda p: MP3(p, ID3=ID3), track_numbering,
-            job_positions, prefix_part_titles, comment,
+            job_positions, prefix_part_titles, comment, split_works,
         )
 
     def _tag_aiff(self, file_path, track, release, cover_data=None, track_numbering=DEFAULT_TRACK_NUMBERING,
-                  job_positions=None, prefix_part_titles=True, comment=None):
+                  job_positions=None, prefix_part_titles=True, comment=None, split_works=None):
         return self._tag_id3_format(
             file_path, track, release, cover_data, AIFF, track_numbering, job_positions,
-            prefix_part_titles, comment,
+            prefix_part_titles, comment, split_works,
         )
 
     def sanitize_filename(self, name: str) -> str:
@@ -1475,6 +1582,7 @@ class MetadataHandler:
     def create_track_filename(
         self, track: "Track", release: DiscogsRelease, output_format: str = "flac",
         job_positions: Optional[List[str]] = None, prefix_part_titles: bool = True,
+        split_works: Optional[List[str]] = None,
     ) -> str:
         """
         Create filename for track.
@@ -1492,7 +1600,7 @@ class MetadataHandler:
         format_config = OUTPUT_FORMATS.get(output_format, OUTPUT_FORMATS["flac"])
         ext = format_config["extension"]
 
-        discogs_track = self._find_discogs_track(track, release, job_positions, prefix_part_titles)
+        discogs_track = self._find_discogs_track(track, release, job_positions, prefix_part_titles, split_works)
         if not discogs_track:
             return f"{track.vinyl_number}-Unknown{ext}"
 

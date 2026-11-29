@@ -10,6 +10,7 @@ import os
 import re
 import math
 import hashlib
+import unicodedata
 import uuid
 import shutil
 import threading
@@ -71,7 +72,7 @@ from track_boundaries import (
     music_span,
     smooth_envelope,
 )
-from metadata_handler import MetadataHandler, ReleaseNotFound
+from metadata_handler import MetadataHandler, PART_POSITION_PATTERN, ReleaseNotFound, make_discogs_client
 from backend.sessions import (
     OutputSpec,
     TitleSourceSpec,
@@ -182,6 +183,9 @@ def _serialize_job(session: Session) -> dict:
             out["tracks"] = list(run.output_files)
         if run.error:
             out["error"] = run.error
+    out["warnings"] = list(run.warnings) if run is not None else []
+    out["run_id"] = run.run_id if run is not None else None
+    out["filename"] = session.source_filename
     return out
 
 # Initialize config and handlers
@@ -389,8 +393,14 @@ class TrackBoundary(BaseModel):
     declick: Optional[str] = None  # per-track override; None = the panel setting
 
 
-CUSTOM_TRACK_POSITION = r"^[A-Z]+\d+(?:[.\-]\d+)?$"  # A1, B12, or a Discogs sub-track like B6.1
+# A custom or renamed track's position: A1, B12, or a lettered one like B4a, B6.1, B1.a (the split-part pattern)
+CUSTOM_TRACK_POSITION = PART_POSITION_PATTERN.pattern
+# A borrowed movement's position keeps the narrower shape it always had (title source assignments)
+TITLE_SOURCE_POSITION = r"^[A-Z]+\d+(?:[.\-]\d+)?$"
 MAX_CUSTOM_TRACKS = 99
+# Most index tracks (works) a release can have split, and the longest position string
+MAX_SPLIT_WORKS = 99
+MAX_SPLIT_WORK_POSITION = 16
 # Most tracks one guided detection / Smart Rescan places; must match MAX_GUIDED_TRACKS in app.js.
 MAX_EXPECTED_TRACKS = 99
 MAX_CUSTOM_TITLE = 200
@@ -407,6 +417,8 @@ class CustomTrack(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("title must not be blank")
+        if any(unicodedata.category(char) == "Cc" for char in value):
+            raise ValueError("title must not contain control characters")
         return value
 
 
@@ -416,7 +428,7 @@ MAX_TITLE_SOURCE_POSITION = 32
 
 class TitleSourceAssignment(BaseModel):
     """One borrowed movement/track: the position it gets on the primary and where it comes from."""
-    position: str = Field(min_length=1, max_length=12, pattern=CUSTOM_TRACK_POSITION)
+    position: str = Field(min_length=1, max_length=12, pattern=TITLE_SOURCE_POSITION)
     source: str = Field(min_length=1, max_length=MAX_TITLE_SOURCE_POSITION)  # donor part / top-level position
 
 
@@ -480,12 +492,15 @@ class ProcessRequest(BaseModel):
     hum_filter: bool = False     # mains-hum notch
     hum_freq: int = 60           # 50 | 60 Hz (ignored while hum_filter is off, so old clients sending 50 are harmless)
     hiss_reduction: str = "off"  # off | light | medium | strong
-    album_gain: bool = False     # one gain for the whole album to -14 LUFS
+    album_gain: bool = False     # one gain for the whole album to about -14 LUFS
     replaygain: bool = True      # write ReplayGain 2.0 track + album tags
     bit_depth: Optional[str] = None  # per-workspace depth; omitted uses the server default
     custom_tracks: Optional[List[CustomTrack]] = Field(default=None, max_length=MAX_CUSTOM_TRACKS)  # user-added tracks / renamed Discogs titles
     album_description: Optional[bool] = None  # Wikipedia lead paragraph in the Comment tag; False turns the lookup off, anything else follows the saved setting
     prefix_part_titles: bool = True  # title split (index) track parts "Work: Movement"; False = bare part title
+    # Positions of the index (umbrella) tracks the user split into parts; the server never infers it
+    split_works: List[Annotated[str, Field(min_length=1, max_length=MAX_SPLIT_WORK_POSITION)]] = Field(
+        default_factory=list, max_length=MAX_SPLIT_WORKS)
     title_source: Optional[TitleSource] = None  # movements borrowed from another release
 
 
@@ -2214,11 +2229,12 @@ def _serialize_release(release) -> dict:
 
 def _serialize_track(t) -> dict:
     out = {"position": t.position, "title": t.title, "duration": t.duration_str}
-    parts = getattr(t, "parts", None)
-    if parts:  # umbrella (index) track: the parts it can be unfolded into
+    if t.parts:  # umbrella (index) track: its parts (a title source's movements, or what a split makes)
         out["parts"] = [
-            {"position": p["position"], "title": p["title"], "duration": p["duration"]} for p in parts
+            {"position": p["position"], "title": p["title"], "duration": p["duration"]} for p in t.parts
         ]
+        # Only a work whose parts have distinct lettered positions can be split into tracks of their own
+        out["splittable"] = t.splittable
     return out
 
 
@@ -2374,6 +2390,7 @@ def _output_spec(request: ProcessRequest, noise_profile=None) -> OutputSpec:
         bit_depth=request.bit_depth or config.bit_depth,
         custom_tracks=tuple((entry.position, entry.title) for entry in request.custom_tracks or []),
         prefix_part_titles=request.prefix_part_titles,
+        split_works=tuple(sorted(set(request.split_works))),
         title_source=_title_source_spec(request.title_source),
         album_description=_resolve_album_description(request.album_description),
     )
@@ -2382,6 +2399,23 @@ def _output_spec(request: ProcessRequest, noise_profile=None) -> OutputSpec:
 class AlbumProcessRequest(BaseModel):
     job_id: uuid.UUID
     files: List[ProcessRequest]
+
+
+def _split_disagreement(release_id: int, position: str, files) -> str:
+    """The 400 text for an album job whose recordings disagree about one split index track: the work
+    (title when the release is already cached, else its position) and who splits or exports it."""
+    def recording(item) -> str:
+        session = session_store.get(item.file_id)
+        return getattr(session, "source_filename", None) or item.file_id
+
+    release = metadata_handler._release_cache.get(int(release_id))  # a peek: never a Discogs call
+    work = next((track for track in getattr(release, "tracks", []) if track.position == position), None)
+    label = f"{work.title} ({position})" if work else position
+    splitting = [recording(item) for item in files if position in item.split_works]
+    whole = [recording(item) for item in files
+             if position not in item.split_works and position in {entry.discogs.strip() for entry in item.track_mapping}]
+    return (f"Recordings disagree on which index tracks are split: {label} is split in {', '.join(splitting)} "
+            f"but exported whole by {', '.join(whole)}.")
 
 
 @app.post("/api/process-album")
@@ -2411,6 +2445,19 @@ async def process_album(request: AlbumProcessRequest):
     if len(title_sources) > 1:
         raise HTTPException(status_code=400, detail="Recordings disagree on the title source.")
     shared_title_source = next(iter(title_sources), None)
+    # Split index tracks are merged like custom tracks: every member is tagged with the union, so
+    # numbering agrees across recordings.  Only a real conflict is refused: a member exporting a
+    # split work's umbrella position whole while it did not split that work itself.
+    shared_split_works = tuple(sorted({position for item in request.files for position in item.split_works}))
+    # As the tagging does, ignore an entry for a work that cannot be split (known once the release is cached)
+    cached = metadata_handler._release_cache.get(int(reference.release_id))
+    unsplittable = {track.position for track in getattr(cached, "tracks", []) if getattr(track, "parts", None) and not track.splittable}
+    shared_split_works = tuple(position for position in shared_split_works if position not in unsplittable)
+    for item in request.files:
+        exported = {entry.discogs.strip() for entry in item.track_mapping}
+        conflicts = sorted((set(shared_split_works) - set(item.split_works)) & exported)
+        if conflicts:
+            raise HTTPException(status_code=400, detail=_split_disagreement(reference.release_id, conflicts[0], request.files))
     members = []
     positions = set()
     file_ids = set()
@@ -2445,7 +2492,8 @@ async def process_album(request: AlbumProcessRequest):
             if not position or position in positions:
                 raise HTTPException(status_code=400, detail="Album positions must be nonempty and unique across recordings.")
             positions.add(position)
-        members.append(AlbumMember(session, replace(_output_spec(item), custom_tracks=shared_custom, title_source=shared_title_source), item.release_id))
+        members.append(AlbumMember(session, replace(_output_spec(item), custom_tracks=shared_custom, title_source=shared_title_source,
+                                      split_works=shared_split_works), item.release_id))
     # No await before all validations/reservations: competing requests cannot split the group.
     for member, item in zip(members, request.files):
         member.session.set_boundaries(list(item.track_boundaries))
@@ -2526,6 +2574,10 @@ _PHASE_TO_UI_STEP = {
 }
 
 
+# Progress messages with this prefix are problems the export survived; the run keeps them.
+PROGRESS_WARNING_PREFIX = "Warning:"
+
+
 async def process_file_background(request: ProcessRequest):
     """Always release a single-export reservation, including failures before pipeline startup."""
     session = session_store.get(request.file_id)
@@ -2563,19 +2615,38 @@ async def _process_file_background(request: ProcessRequest):
 
     loop = asyncio.get_running_loop()
 
-    async def emit(event: ProgressEvent) -> None:
+    # Until the pipeline calls mark_processing (after the release fetch), session.last_run is still the
+    # previous export's record.  This job reports only its own run, so a re-export that fails that early
+    # never sends the earlier run's id and warnings as its own.
+    previous_run = session.last_run
+
+    def this_run():
         run = session.last_run
+        return run if run is not previous_run else None
+
+    def job_fields() -> dict:
+        """Identity and warnings every job broadcast carries (a client may not have the file open)."""
+        run = this_run()
+        return {
+            "file_id": file_id,
+            "filename": session.source_filename,
+            "run_id": run.run_id if run is not None else None,
+            "warnings": list(run.warnings) if run is not None else [],
+        }
+
+    async def emit(event: ProgressEvent) -> None:
+        run = this_run()
         if event.phase == "complete":
             await broadcast_message({
                 "type": "complete",
-                "file_id": file_id,
+                **job_fields(),
                 "output_path": str(run.output_folder) if run and run.output_folder else "",
                 "tracks": list(run.output_files) if run else [],
             })
         elif event.phase == "error":
             await broadcast_message({
                 "type": "error",
-                "file_id": file_id,
+                **job_fields(),
                 "message": event.message,
                 "recoverable": False,
             })
@@ -2585,15 +2656,20 @@ async def _process_file_background(request: ProcessRequest):
                 run.message = event.message
             await broadcast_message({
                 "type": "progress",
-                "file_id": file_id,
+                **job_fields(),
                 "step": _PHASE_TO_UI_STEP.get(event.phase, event.phase),
                 "progress": event.fraction,
                 "message": event.message,
             })
 
     def on_progress(event: ProgressEvent) -> None:
-        # pipeline.run executes in a worker thread; bounce each event back
-        # to the main loop so broadcasts stay single-threaded.
+        # pipeline.run executes in a worker thread.  A warning is recorded on the run right here,
+        # synchronously: the pipeline may call mark_complete straight after this returns, and a
+        # status poll must not see "complete" without it while emit() waits for the event loop.
+        run = this_run()
+        if run is not None and event.message.startswith(PROGRESS_WARNING_PREFIX) and event.message not in run.warnings:
+            run.warnings.append(event.message)
+        # Bounce the event back to the main loop so broadcasts stay single-threaded.
         asyncio.run_coroutine_threadsafe(emit(event), loop)
 
     try:
@@ -2800,15 +2876,11 @@ async def setup_discogs_token(request: DiscogsSetupRequest):
     """
     try:
         # Validate token
-        import discogs_client
-
-        test_client = discogs_client.Client(
-            request.user_agent,
-            user_token=request.token
-        )
+        test_client = make_discogs_client(request.user_agent, request.token)
 
         try:
-            identity = test_client.identity()
+            # Off the event loop: a stalled Discogs can block for the whole request timeout
+            identity = await asyncio.to_thread(test_client.identity)
             username = identity.username
         except Exception as e:
             raise HTTPException(

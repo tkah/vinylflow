@@ -57,7 +57,7 @@ class FakeMetadata:
         self.tag_calls.append((file_path, track.vinyl_number, output_format))
 
     def create_track_filename(self, track, release, output_format, job_positions=None,
-                              prefix_part_titles=True) -> str:
+                              prefix_part_titles=True, split_works=None) -> str:
         return f"{track.vinyl_number}-track.{output_format}"
 
 
@@ -312,7 +312,7 @@ def test_description_uses_primary_ids_before_custom_tracks_replace_release(sessi
     primary.master_id = 5
     metadata = DescribingMetadata(primary, descriptions)
     # The per-job copy has different identifiers; the lookup must still use the primary's.
-    monkeypatch.setattr(pipeline, "with_custom_tracks", lambda release, custom: FakeRelease(id=777))
+    monkeypatch.setattr(pipeline, "with_custom_tracks", lambda release, custom, split_works=(): FakeRelease(id=777))
     spec = OutputSpec(output_format="flac", output_dir=tmp_path / "out", replaygain=False,
                       album_description=True, custom_tracks=(("A1", "X"),))
     run_described(session, spec, metadata)

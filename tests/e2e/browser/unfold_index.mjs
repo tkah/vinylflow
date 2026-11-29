@@ -1,32 +1,53 @@
 // Index track (suite): "Split into parts" re-detects for the part count, "Keep as one track" folds back.
-import { launch } from './bidi.mjs';
-const OUT = process.argv[2];
-const b = await launch(`${OUT}/profile`);
-const A = `const a = Alpine.$data(document.querySelector('[x-data]'));`;
-const state = () => b.eval(`${A} const r = a.waveformRegions ? a.waveformRegions.getRegions() : [];
+// Expect: 2 regions folded -> 3 split -> 2 folded again; once split, the mapping labels read
+// "Suite In Two Movements: I. Allegro" / "...: II. Adagio", and with the prefix box unticked the bare titles.
+import { launch, outputDir, expect } from './bidi.mjs';
+import { APP, waitFor, importAll, problems } from './app.mjs';
+const OUT = outputDir();
+let b;
+const WORK = 'Suite In Two Movements';
+const state = () => b.eval(`${APP} const r = a.waveformRegions ? a.waveformRegions.getRegions() : [];
   return JSON.stringify({ release: a.selectedRelease?.title || null, positions: (a.selectedRelease?.tracks || []).map(t => t.position),
     regions: r.filter(x => String(x.id).startsWith('track-')).length, loading: a.waveformLoading, analyzing: a.analyzing,
-    banner: a.editBanner, results: a.searchResults.length, index: a.indexTracks.map(e => [e.range, e.title, e.unfolded]),
-    button: document.querySelector('[data-testid=index-tracks] button')?.textContent.trim() || null });`);
-const waitFor = async (cond, label, ms = 20000) => { const t0 = Date.now(); let s;
-  while (Date.now() - t0 < ms) { s = await state(); if (cond(s)) return s; await b.sleep(250); }
-  throw new Error(`timeout waiting for ${label}: ${JSON.stringify(s)}`); };
+    banner: a.editBanner, results: a.searchResults.length,
+    index: a.indexTracks.map(e => [e.range, e.title, e.unfolded]),
+    button: document.querySelector('[data-testid=index-tracks] button')?.textContent.trim() || null,
+    options: [...document.querySelectorAll('select[aria-label="Discogs track for this track"]')].flatMap(select =>
+      [...select.options].map(option => option.textContent.trim())) });`);
+const settled = s => !s.loading && !s.analyzing;
 const shotCard = name => b.eval(`document.getElementById('release-card').scrollIntoView(); return '1';`).then(() => b.sleep(500)).then(() => b.shot(`${OUT}/${name}`));
+const clickSplitButton = () => b.eval(`document.querySelector('[data-testid=index-tracks] button').click(); return '1';`);
 try {
-  await b.goto('http://127.0.0.1:8765/'); await b.sleep(1500);
-  await b.eval(`${A} a.importTab='folder'; await a.loadImportList(); a.importSelected=a.importInfo.files.map(f=>f.name); await a.importSelectedFiles(); return '1';`);
-  await waitFor(s => s.results >= 3, 'search results');
-  await b.eval(`${A} await a.chooseResult(a.searchResults.find(r => r.id === 424244)); return '1';`);
-  let s = await waitFor(s => s.regions === 2 && !s.loading && !s.analyzing, 'folded: 2 regions');
-  console.log('folded', JSON.stringify(s));
+  b = await launch(OUT);
+  await importAll(b);
+  let s = await waitFor(b, state, s => s.results >= 3, 'search results');
+  console.log('1 imported + searched', JSON.stringify(s));
+  await b.eval(`${APP} await a.chooseResult(a.searchResults.find(r => r.id === 424244)); return '1';`);
+  s = await waitFor(b, state, s => s.regions === 2 && settled(s), 'folded: 2 regions');
+  console.log('2 folded', JSON.stringify(s));
+  // The fork's button has no per-work aria-label (that belongs to the PR 34 tree): check its visible text
+  expect(s.button === 'Split into parts' && s.index[0]?.[1] === WORK, `the folded suite offers "Split into parts" (${s.button})`);
   await shotCard('unfold-1-folded.png');
-  await b.eval(`document.querySelector('[data-testid=index-tracks] button').click(); return '1';`);
-  s = await waitFor(s => s.regions === 3 && !s.loading && !s.analyzing && s.index[0]?.[2] === true, 'unfolded: 3 regions');
-  console.log('unfolded', JSON.stringify(s));
-  await shotCard('unfold-2-unfolded.png');
-  await b.eval(`document.querySelector('[data-testid=index-tracks] button').click(); return '1';`);
-  s = await waitFor(s => s.regions === 2 && !s.loading && !s.analyzing && s.index[0]?.[2] === false, 'folded again: 2 regions');
-  console.log('folded again', JSON.stringify(s));
+  await clickSplitButton();
+  s = await waitFor(b, state, s => s.regions === 3 && settled(s) && s.index[0]?.[2] === true, 'split: 3 regions');
+  console.log('3 split', JSON.stringify(s));
+  expect(s.button === 'Keep as one track', `the button now keeps it as one (${s.button})`);
+  expect(s.options.includes(`A2 · ${WORK}: I. Allegro`) || s.options.some(label => label.endsWith(`${WORK}: I. Allegro`)),
+    `the mapping reads "${WORK}: I. Allegro" (${s.options.join(' | ')})`);
+  expect(s.options.some(label => label.endsWith(`${WORK}: II. Adagio`)), `the mapping reads "${WORK}: II. Adagio"`);
+  await shotCard('unfold-2-split.png');
+  // The prefix box off: bare part titles
+  await b.eval(`document.getElementById('prefix-part-titles').click(); return '1';`);
+  s = await waitFor(b, state, s => s.options.some(label => label.endsWith('· I. Allegro')), 'bare part titles');
+  console.log('4 prefix off', JSON.stringify(s.options));
+  expect(!s.options.some(label => label.includes(`${WORK}:`)), 'no work prefix once the box is unticked');
+  expect(s.options.some(label => label.endsWith('· II. Adagio')), 'the second part reads bare too');
+  await b.eval(`document.getElementById('prefix-part-titles').click(); return '1';`);
+  await clickSplitButton();
+  s = await waitFor(b, state, s => s.regions === 2 && settled(s) && s.index[0]?.[2] === false, 'folded again: 2 regions');
+  console.log('5 folded again', JSON.stringify(s));
   await shotCard('unfold-3-folded-again.png');
-} catch (e) { console.log('ERROR', e.message); }
-finally { console.log(b.logs.filter(l => /error/i.test(l)).join('\n')); await b.close(); }
+  expect(problems(b.logs).length === 0, `no console errors: ${problems(b.logs).join(' | ')}`);
+  console.log('PASS');
+} catch (e) { console.log('FAIL', e.message); process.exitCode = 1; }
+finally { if (b) await b.close(); }
