@@ -173,7 +173,7 @@ def run(
 
             temp_output, final_path = targets[i]
 
-            audio_processor.extract_track(
+            extracted = audio_processor.extract_track(
                 session.source_audio,
                 track,
                 temp_output,
@@ -186,6 +186,14 @@ def run(
                 gain_db=gain_db,
                 bit_depth=bit_depth,
             )
+            if not extracted:
+                # ffmpeg failed or timed out and may have left a partial file: never tag or
+                # keep it as a finished track.
+                temp_output.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Could not extract track {track.vinyl_number or track.number} "
+                    "(see the log for the ffmpeg error)"
+                )
 
             tag_extras = {"comment": comment} if comment else {}  # only when found: default call unchanged
             metadata_handler.tag_file(

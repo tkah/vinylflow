@@ -106,6 +106,33 @@ def test_partial_failure_continues_but_does_not_claim_complete_album_tags(tmp_pa
     assert any('incomplete' in warning.lower() for warning in job.warnings)
 
 
+def test_a_member_whose_extraction_fails_leaves_no_partial_file_and_no_shared_tags(tmp_path, monkeypatch):
+    """extract_track reports a failed or timed-out ffmpeg run by returning False (leaving a partial
+    temp file); that member must fail cleanly and the other member must not get album tags."""
+    job, handler = make_job(tmp_path)
+    audio = AudioProcessor()
+    real_extract = audio.extract_track
+    partial_files = []
+
+    def extract(source, track, output, *args, **kwargs):
+        if source == job.members[0].session.source_audio:
+            Path(output).write_bytes(b'partial')
+            partial_files.append(Path(output))
+            return False
+        return real_extract(source, track, output, *args, **kwargs)
+
+    monkeypatch.setattr(audio, 'extract_track', extract)
+    job.run(audio, handler)
+    states = job.view()['files']
+    assert states[0]['status'] == 'error' and 'Could not extract' in states[0]['error']
+    assert states[1]['status'] == 'complete'
+    assert not partial_files[0].exists()
+    tags = FLAC(output_paths(SimpleNamespace(members=[job.members[1]]))[0])
+    assert 'replaygain_track_gain' in tags
+    assert 'replaygain_album_gain' not in tags
+    assert any('incomplete' in warning.lower() for warning in job.warnings)
+
+
 def test_gain_and_replaygain_off_stay_off(tmp_path):
     job, handler = make_job(tmp_path, gain=False, replaygain=False)
     job.run(AudioProcessor(), handler)

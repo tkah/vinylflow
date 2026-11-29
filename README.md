@@ -52,8 +52,9 @@ Turn your vinyl recordings into perfectly tagged, organized digital files in min
 **Sound**
 
 - **Audio processing panel:** rumble filter, click & pop removal (with detection and per-track
-  strength), hum removal, hiss reduction, optional album gain, ReplayGain tags, and a one-track A/B
-  test including "hear what was removed".
+  strength; stronger settings catch fainter clicks but take longer, and above 48 kHz Medium and
+  Strong run as Light), hum removal, hiss reduction, optional album gain, ReplayGain tags, and a
+  one-track A/B test including "hear what was removed".
 - **Bit depth:** exports match the source (24-bit stays 24-bit, including AIFF) or 24-bit on request.
 
 **Tags**

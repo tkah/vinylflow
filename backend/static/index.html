@@ -533,7 +533,7 @@
                                 <option :value="lvl.id" :selected="config.declick === lvl.id" x-text="lvl.label"></option>
                             </template>
                         </select>
-                        <p class="text-xs mt-1" style="color: #8A8A86;">Same setting as the Audio processing panel. Stronger settings catch fainter clicks but take longer to process.</p>
+                        <p class="text-xs mt-1" style="color: #8A8A86;">Same setting as the Audio processing panel. Stronger settings catch fainter clicks but take longer to process. Above 48 kHz, Medium and Strong run as Light.</p>
                     </div>
                     <div data-testid="settings-hum">
                         <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
@@ -1296,6 +1296,9 @@
                     </div>
                 </div>
             </div>
+            <!-- #waveform-area holds the waveform, the loading overlay and the scrollbar: the wheel and trackpad-pinch
+                 listeners sit on it, so Ctrl + wheel never zooms the page over any of them -->
+            <div id="waveform-area">
             <!-- The loading overlay sits over the (fixed-height) waveform area, not below it -->
             <div class="relative" x-show="!fallbackAudioUrl">
                 <div id="waveform" class="w-full"></div>
@@ -1311,6 +1314,7 @@
             <div x-show="waveScrollable" x-cloak class="wave-scrollbar" data-testid="wave-scrollbar" aria-hidden="true"
                  @pointerdown="waveScrollbarDown($event)" title="Drag to move through the recording">
                 <div class="wave-scrollbar-thumb" :style="waveThumbStyle()"></div>
+            </div>
             </div>
             <div class="mb-6"></div>
             <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -1616,7 +1620,7 @@
                                                 x-text="lvl.label"></button>
                                     </template>
                                 </div>
-                                <p class="mt-2 text-xs text-muted">Stronger settings catch fainter clicks but take longer to process. Use the test below to hear the difference on your record.</p>
+                                <p class="mt-2 text-xs text-muted">Stronger settings catch fainter clicks but take longer to process. Above 48 kHz, Medium and Strong run as Light. Use the test below to hear the difference on your record.</p>
                             </div>
 
                             <!-- Hiss reduction -->

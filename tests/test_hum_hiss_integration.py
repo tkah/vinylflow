@@ -327,6 +327,7 @@ class _Audio:
     def extract_track(self, source, track, output, output_format, **kw):
         output.write_bytes(b"x")
         self.extract.append(kw)
+        return True  # the real extract_track reports success with True
 
     def measure_ranges(self, source, ranges, rumble, declick, **kw):
         self.measure.append((rumble, declick, kw))

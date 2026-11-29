@@ -870,6 +870,16 @@ def start_click_scan(session: Session, strength: str) -> "asyncio.Task":
     return task
 
 
+async def _click_scan_strength(session: Session, requested: str) -> str:
+    """Strength a scan really runs, caches and reports for the panel's ``requested`` one: the
+    panel's (``off`` scans at medium), as the source's rate allows (``effective_declick``), so
+    the scan finds what the export's remover would change.  The client compares its panel with
+    ``requested``, never with this."""
+    strength = click_detection.scan_strength(requested)
+    # Starlette's pool, not asyncio's default executor, which long encodes hold (see /api/audio's stat)
+    return await run_in_threadpool(audio_processor.effective_declick_for, session.source_audio, strength)
+
+
 class ClickScanRequest(BaseModel):
     declick: str = "medium"   # panel strength; "off" scans at medium
 
@@ -882,7 +892,7 @@ async def post_clicks(file_id: str, req: ClickScanRequest):
         raise HTTPException(status_code=404, detail="File not found")
     _require_source(session)
     requested = _check_declick(req.declick)
-    strength = click_detection.scan_strength(requested)
+    strength = await _click_scan_strength(session, requested)
     cached = _click_cached(file_id, strength)
     if cached is None:
         start_click_scan(session, strength)
@@ -896,7 +906,7 @@ async def get_clicks(file_id: str, declick: str = "medium"):
     if session is None:
         raise HTTPException(status_code=404, detail="File not found")
     requested = _check_declick(declick)
-    strength = click_detection.scan_strength(requested)
+    strength = await _click_scan_strength(session, requested)
     return _click_view(file_id, strength, requested, _click_cached(file_id, strength))
 
 
@@ -1872,6 +1882,9 @@ def _run_restoration_test(
     rumble: bool, declick: str, hum: int = 0, hiss: str = "off",
     noise: Optional[NoiseProfile] = None,
 ) -> dict:
+    # The strength the export would run at this source's rate (per-range overrides get the same
+    # mapping inside measure_ranges); the render names, cache keys and reply all follow it.
+    declick = audio_processor.effective_declick_for(source, declick)
     gain_db = None
     if req.album_gain:
         gain_db = _rt_album_gain(session_id, source, ranges, rumble, declick, hum, hiss, noise)

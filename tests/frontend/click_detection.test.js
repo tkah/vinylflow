@@ -138,6 +138,32 @@ const done = (strength, times, requested = strength) => ({ strength, requested, 
     assert.strictEqual(posts, 2, 'stale strength is rescanned'); a.stopClickPoll('f1');
   }
 
+  // ---- a scan the server ran weaker than asked (Medium/Strong run as Light above 48 kHz) ----
+  { const a = mk(); a.declick = 'strong'; let posts = 0;
+    global.fetch = async (u, o = {}) => {
+      if (o.method === 'POST') { posts++; return { ok: true, json: async () => ({ status: 'running', strength: 'light', requested: 'strong', progress: 0 }) }; }
+      return { ok: true, json: async () => ({ status: 'done', strength: 'light', requested: 'strong', progress: 1, times: [5, 6], scanned_at: 't' }) };
+    };
+    await a.scanClicks(); assert.strictEqual(posts, 1);
+    a.onClickScanMessage({ type: 'click_scan_complete', file_id: 'f1', strength: 'light', count: 2 });   // the server names the strength it ran
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(a.clickScanFor().status, 'done'); assert.strictEqual(a.clickScanFor().strength, 'light');
+    assert.strictEqual(a.clickScanNote(), '2 clicks found at light');
+    assert.ok(/detected at light/.test(a.clickTooltip(a.detectedTracks[0])));
+    // The panel still says Strong and the scan answers Strong: nothing starts another scan, ever.
+    a.ensureClickScan(); a.setDeclick('medium'); a.setDeclick('strong');
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(posts, 2, 'only the Medium step asked again (a different request); Strong again is answered by the scan');
+    a.stopClickPoll('f1');
+    const b = mk(); b.declick = 'strong'; b.clickScans = { f1: { strength: 'light', requested: 'strong', status: 'done', progress: 1, times: [1] } };
+    posts = 0; b.ensureClickScan(); b.setDeclick('strong'); await new Promise(r => setImmediate(r));
+    assert.strictEqual(posts, 0, 'a mapped result is reused, not re-scanned');
+    // Off asked for the Medium scan; above 48 kHz that ran as Light and the note says so
+    const c = mk(); c.clickScans = { f1: { strength: 'light', requested: 'off', status: 'done', progress: 1, times: [1, 2] } };
+    assert.strictEqual(c.clickScanNote(), '2 clicks found (scanned at Light; click removal is off)');
+    c.declick = 'off'; posts = 0; c.ensureClickScan(); assert.strictEqual(posts, 0);
+  }
+
   // ---- error state ----
   { const a = mk(); const toasts = []; a.notify = (m, o) => toasts.push([m, o]);
     global.fetch = async () => ({ ok: true, json: async () => ({ status: 'error', strength: 'medium', requested: 'off', error: 'ffmpeg exploded' }) });

@@ -79,7 +79,8 @@ def parse_duration_header(ffmpeg_stderr: str) -> Optional[float]:
 
 
 _STREAM_AUDIO_RE = re.compile(r"Stream #\S+.*?Audio:\s*([^\n]*)")
-_PCM_CODEC_RE = re.compile(r"\bpcm_([suf])(\d+)(?:le|be)\b")
+# The endianness suffix is absent for 8-bit codecs (``pcm_u8``, ``pcm_s8``).
+_PCM_CODEC_RE = re.compile(r"\bpcm_([suf])(\d+)(?:le|be)?\b")
 _BIT_ANNOTATION_RE = re.compile(r"\((\d+) bit\)")
 # ffmpeg sample-format token, e.g. "44100 Hz, stereo, s16, ..." (fallback for non-PCM codecs)
 _SAMPLE_FMT_RE = re.compile(r",\s*(u8|s16|s32|s64|flt|dbl)p?\b")
@@ -181,9 +182,15 @@ RUMBLE_FILTER_ZERO_PHASE = (
 # and the AR window ``w`` (ms) drive transient damage far more than ``t``; a short
 # window (w=30) keeps drum hits intact while a lower threshold ``t`` finds fainter
 # clicks, but t<=1.2 becomes ~20x slower (false positives), so Strong stops at 1.5.
+# Numbers at 44.1 kHz (they hold up to 48 kHz):
 #   light  (t=2.5, b=3, w=30)       ~88% removed, damage 0.020 (retuned, plan 07 slice 1b)
-#   medium (t=1.8, b=3, w=30)       ~96% removed, damage 0.043, as fast as light
-#   strong (t=1.5, b=3, w=30)       ~98% removed, damage 0.063, ~5x slower than light
+#   medium (t=1.8, b=3, w=30)       ~96% removed, damage 0.043, about as fast as light
+#   strong (t=1.5, b=3, w=30)       ~98% removed, damage 0.063, a few times slower than light (content-dependent)
+# Above 48 kHz this breaks down (96 kHz, same signal): medium 0.94 removed / damage
+# 0.166 and strong 0.93 / 0.247 (both over the 0.15 bound, strong no better than
+# medium); on a real record upsampled to 96 kHz medium runs ~0.18x and strong ~3.9x
+# real time (Light ~0.05x).  So above DECLICK_MAX_RATE_FOR_STRONGER_HZ Medium and
+# Strong run as Light (``effective_declick``); Light at 96 kHz measures 0.85 / 0.056.
 # LEGACY_LIGHT (documentation only, not used): the original Restore setting was
 # "adeclick=t=3:b=3" (86% removed, damage 0.073).  It removed fewer clicks *and*
 # damaged transients more than medium, so Light was retuned to a shorter AR window:
@@ -201,6 +208,40 @@ DECLICK_PRESETS = {
     "strong": "adeclick=t=1.5:b=3:w=30",
 }
 DECLICK_LEVELS = ("off",) + tuple(DECLICK_PRESETS)
+
+# Sample rate above which Medium and Strong click removal fall back to Light.
+DECLICK_MAX_RATE_FOR_STRONGER_HZ = 48000
+
+
+def effective_declick(declick: str, sample_rate: Optional[int]) -> str:
+    """The click-removal strength that actually runs for a source at ``sample_rate``.
+
+    Medium/Strong become Light above 48 kHz: there they run several times slower (Strong
+    up to ~4x real time) and damage transients more than at 44.1 kHz (measurements above
+    ``DECLICK_PRESETS``).  Export, album-gain measurement, the A/B test and the click scan all
+    go through this, so they agree.
+    An unknown rate leaves the choice unchanged.
+    """
+    if declick in ("medium", "strong") and sample_rate and sample_rate > DECLICK_MAX_RATE_FOR_STRONGER_HZ:
+        return "light"
+    return declick
+
+
+# ffmpeg time allowed for one track extraction, a guard against a hung ffmpeg: never under
+# the floor, else four seconds per second of audio, scaled up for rates above 48 kHz (the
+# filters cost more per second). Generous on purpose: Strong on noisy 48 kHz material ran
+# at ~0.2x real time on a fast machine, and a NAS CPU can be several times slower.
+EXTRACT_TIMEOUT_MIN_S = 600
+EXTRACT_TIMEOUT_PER_AUDIO_S = 4.0
+EXTRACT_TIMEOUT_BASE_RATE_HZ = 48000
+# Loudness measurements never get less than this (a whole album, or several, in one ffmpeg pass).
+MEASURE_TIMEOUT_MIN_S = 1800
+
+
+def extract_timeout_s(duration_s: float, sample_rate: Optional[int]) -> float:
+    """Timeout in seconds for extracting ``duration_s`` of audio at ``sample_rate``."""
+    rate_factor = max(1.0, sample_rate / EXTRACT_TIMEOUT_BASE_RATE_HZ) if sample_rate else 1.0
+    return max(EXTRACT_TIMEOUT_MIN_S, duration_s * EXTRACT_TIMEOUT_PER_AUDIO_S * rate_factor)
 
 # Legacy ``restoration_level`` 1 (rumble + clicks) -> new settings.
 LEGACY_RESTORE = (True, "light")
@@ -231,6 +272,16 @@ LEGACY_RESTORE = (True, "light")
 HUM_FREQS = (50, 60)
 HUM_NOTCH_Q = 20
 HUM_HARMONICS = 6
+
+
+def measure_timeout_s(spans: List[Tuple[float, Optional[int]]]) -> float:
+    """Timeout for one loudness pass over ``(seconds, sample_rate)`` spans: the clean-up chain
+    runs once more there, so each span gets the export's allowance, at least MEASURE_TIMEOUT_MIN_S."""
+    total = sum(
+        seconds * EXTRACT_TIMEOUT_PER_AUDIO_S * (max(1.0, rate / EXTRACT_TIMEOUT_BASE_RATE_HZ) if rate else 1.0)
+        for seconds, rate in spans
+    )
+    return max(MEASURE_TIMEOUT_MIN_S, total)
 
 
 def hum_filter(
@@ -689,6 +740,15 @@ class AudioProcessor:
             self._probe_cache[key] = info
         return info[:2]
 
+    def effective_declick_for(self, file_path: Path, declick: Optional[str]) -> Optional[str]:
+        """``effective_declick`` for the sample rate of ``file_path`` (cached header read).
+
+        "off" and None pass through without probing."""
+        if not declick or declick == "off":
+            return declick
+        _, rate = self.probe_info(file_path)
+        return effective_declick(declick, rate)
+
     def padded_cut(self, file_path: Path, start: float, end: float):
         """``padded_window`` for a cut of ``file_path`` or None if the source
         can't be probed (callers then fall back to an unpadded cut)."""
@@ -926,7 +986,7 @@ class AudioProcessor:
 
     # --- Loudness measurement ---------------------------------------------
 
-    def _measure(self, args: list, timeout: int = 1800) -> Optional[Loudness]:
+    def _measure(self, args: list, timeout: float = MEASURE_TIMEOUT_MIN_S) -> Optional[Loudness]:
         """Run one ebur128 pass (``args`` up to the filter) and parse it."""
         try:
             result = run_ffmpeg(args + ["-f", "null", "-"], capture_output=True, timeout=timeout)
@@ -964,8 +1024,11 @@ class AudioProcessor:
         range's edge leaked into the measurement."""
         if not ranges:
             return None
-        norm = [(r[0], r[1], (r[2] if len(r) > 2 and r[2] else declick)) for r in ranges]
-        return self._measure_ranges_concat(input_file, norm, rumble, hum, hiss, noise)
+        # Each range runs at the strength its source's rate allows, as in the export.
+        norm = [(r[0], r[1], self.effective_declick_for(input_file, r[2] if len(r) > 2 and r[2] else declick))
+                for r in ranges]
+        timeout = measure_timeout_s([(end - start, self.probe_info(input_file)[1]) for start, end, _ in norm])
+        return self._measure_ranges_concat(input_file, norm, rumble, hum, hiss, noise, timeout)
 
     def _measure_ranges_concat(
         self,
@@ -975,6 +1038,7 @@ class AudioProcessor:
         hum: int = 0,
         hiss: str = "off",
         noise: Optional[NoiseProfile] = None,
+        timeout: float = MEASURE_TIMEOUT_MIN_S,
     ) -> Optional[Loudness]:
         """Per-range chains: one seeked input per range (memory-bounded), each
         through its own chain, concatenated into a single ebur128 pass."""
@@ -995,7 +1059,7 @@ class AudioProcessor:
             ";".join(parts)
             + f";{joined}concat=n={len(ranges)}:v=0:a=1,ebur128=peak=true:framelog=quiet"
         )
-        return self._measure(args + ["-filter_complex", graph])
+        return self._measure(args + ["-filter_complex", graph], timeout)
 
     def measure_sources(self, sources: List[LoudnessSource]) -> Optional[Loudness]:
         """Measure concatenated, separately cleaned cuts, retaining the native peak ceiling.
@@ -1030,7 +1094,8 @@ class AudioProcessor:
         for source, count in zip(sources, channels):
             for bounds in source.ranges:
                 start, end = bounds[:2]
-                declick = bounds[2] if len(bounds) > 2 and bounds[2] else source.declick
+                declick = self.effective_declick_for(
+                    source.path, bounds[2] if len(bounds) > 2 and bounds[2] else source.declick)
                 chain = build_export_filters(source.rumble, declick, None, hum=source.hum,
                                              hiss=source.hiss, noise=source.noise)
                 window = self.padded_cut(source.path, start, end)
@@ -1046,7 +1111,9 @@ class AudioProcessor:
                 parts.append(f"[{index}:a]{chain}{resample},{_measure_layout(count, all_mono)}[s{index}]")
         inputs = "".join(f"[s{index}]" for index in range(len(parts)))
         graph = ";".join(parts) + f";{inputs}concat=n={len(parts)}:v=0:a=1,ebur128=peak=true:framelog=quiet"
-        album = self._measure(args + ["-filter_complex", graph])
+        timeout = measure_timeout_s([(bounds[1] - bounds[0], rate)
+                                     for source, rate in zip(sources, rates) for bounds in source.ranges])
+        album = self._measure(args + ["-filter_complex", graph], timeout)
         return Loudness(album.integrated, max([album.true_peak, *peaks])) if album else None
 
     def measure_file(self, file_path: Path) -> Optional[Loudness]:
@@ -1162,6 +1229,10 @@ class AudioProcessor:
 
         format_config = OUTPUT_FORMATS.get(output_format, OUTPUT_FORMATS["flac"])
 
+        # Probed once per source (cached); the rate picks the click-removal strength and timeout.
+        _, source_rate = self.probe_info(input_file)
+        declick = effective_declick(declick, source_rate)
+
         # -ss/-t before -i: input-side seek, so ffmpeg jumps straight to the
         # track instead of decoding everything before it. Sample-accurate for
         # PCM WAV/AIFF input.
@@ -1207,7 +1278,11 @@ class AudioProcessor:
         ])
 
         try:
-            result = run_ffmpeg(args, capture_output=True, timeout=600)
+            result = run_ffmpeg(
+                args,
+                capture_output=True,
+                timeout=extract_timeout_s(track.duration, source_rate),
+            )
 
             if result.returncode != 0:
                 print(f"Error: ffmpeg failed: {result.stderr}")
@@ -1235,7 +1310,7 @@ class AudioProcessor:
             return True
 
         except subprocess.TimeoutExpired:
-            print(f"Error: Track extraction timed out")
+            print(f"Error: extracting {output_file.name} timed out after {extract_timeout_s(track.duration, source_rate):.0f} s")
             return False
         except Exception as e:
             print(f"Error extracting track: {e}")
