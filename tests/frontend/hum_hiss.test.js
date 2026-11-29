@@ -132,11 +132,21 @@ const mk=()=>{ const a=vinylApp(); a.notify=()=>{}; a.currentFileId='f'; a.curre
   }
   // ---- A/B request body + applied text ----
   { fakeServer(); const a=mk(); a.rumbleFilter=true; a.humFilter=true; a.humFreq=60; a.declick='medium'; a.hissReduction='light'; a.albumGain=true;
-    let body; global.fetch=async(u,o)=>{ if(u.startsWith('/api/clicks')) return {ok:true,json:async()=>({status:'running',strength:'medium',requested:'medium',progress:0})}; body=JSON.parse(o.body);
+    // Panel saves of the blocks above are serialized and may still be in flight (a PUT /api/config, not the render): ignore them.
+    let body; global.fetch=async(u,o)=>{ if(o&&o.method==='PUT') return {ok:true,json:async()=>({})}; if(u.startsWith('/api/clicks')) return {ok:true,json:async()=>({status:'running',strength:'medium',requested:'medium',progress:0})}; body=JSON.parse(o.body);
       return {ok:true,json:async()=>({original_url:'/o',processed_url:'/p',original_lufs:-20,processed_lufs:-18,gain_db:2.1,chain:'c',hum:60,hiss:'light'})}; };
     await a.abRender();
     assert.deepStrictEqual([body.hum_filter,body.hum_freq,body.hiss_reduction],[true,60,'light']);
     assert.strictEqual(a.abAppliedText(),'Rumble + hum 60 Hz + clicks (medium) + hiss (light) + album gain +2.1 dB');
+    a.stopClickPoll('f');
+  }
+  // Above 48 kHz the server renders Strong as Light and says so: "Processed:" names what was rendered
+  { fakeServer(); const a=mk(); a.declick='strong';
+    let body; global.fetch=async(u,o)=>{ if(o&&o.method==='PUT') return {ok:true,json:async()=>({})}; if(u.startsWith('/api/clicks')) return {ok:true,json:async()=>({status:'running',strength:'light',requested:'strong',progress:0})}; body=JSON.parse(o.body);
+      return {ok:true,json:async()=>({original_url:'/o',processed_url:'/p',original_lufs:-20,processed_lufs:-20,chain:'c',declick:'light'})}; };
+    await a.abRender();
+    assert.strictEqual(body.declick,'strong','the request carries the panel strength');
+    assert.strictEqual(a.abAppliedText(),'Clicks (light) only','the line shows the strength the server rendered');
     a.stopClickPoll('f');
   }
   { const a=mk(); a.abResult={rumble:true,hum:60,declick:'medium',hiss:'light',album:false};

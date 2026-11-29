@@ -48,6 +48,30 @@ def test_parse_source_bit_depth(stream, expected):
     assert parse_source_bit_depth(_line(stream)) == expected
 
 
+@pytest.mark.parametrize(
+    "stream",
+    [
+        # 8-bit PCM codec names carry no endianness suffix.  ``pcm_s8`` has no sample-format token the
+        # fallback knows (``s8``), so only the codec name tells the depth: without it the depth is unknown
+        # and the export would go to 24 bit.
+        "pcm_s8, 44100 Hz, stereo, s8, 705 kb/s",
+        "pcm_s8, 44100 Hz, stereo",
+        "pcm_u8 ([1][0][0][0] / 0x0001), 44100 Hz, stereo, u8, 705 kb/s",
+    ],
+)
+def test_parse_source_bit_depth_8_bit(stream):
+    assert parse_source_bit_depth(_line(stream)) == 16
+
+
+@pytest.mark.parametrize(
+    "codec",
+    ["pcm_bluray", "pcm_s16le_planar", "pcm_s24daud", "pcm_s16be_planar", "pcm_dvd"],
+)
+def test_parse_source_bit_depth_ignores_other_pcm_names(codec):
+    """Word boundaries: only exact ``pcm_<s|u|f><bits>[le|be]`` names are read."""
+    assert parse_source_bit_depth(_line(f"{codec}, 48000 Hz, stereo, 1536 kb/s")) is None
+
+
 def test_parse_unknown_or_empty():
     # Unknown -> None, which export treats as 24 so nothing is ever truncated.
     assert parse_source_bit_depth("") is None
@@ -163,6 +187,14 @@ def wav16(tmp_path):
 @pytest.fixture
 def wav24(tmp_path):
     return make_audio(tmp_path / "s24.wav", "pcm_s24le")
+
+
+@pytest.mark.parametrize("fmt", ["flac", "aiff"])
+def test_8_bit_source_exports_at_16_bit(tmp_path, fmt):
+    src = make_audio(tmp_path / "u8.wav", "pcm_u8")
+    depth = AudioProcessor().probe_audio(src)[1]
+    out = export(src, tmp_path / f"o.{fmt}", fmt, depth)
+    assert depth_of(out) == 16
 
 
 def test_probe_audio(wav16, wav24, tmp_path):

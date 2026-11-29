@@ -21,7 +21,7 @@ const closeTo = (actual, expected, message, tolerance = 1e-9) =>
 function setup({ clientWidth = 1000, duration = 100, zoomPxPerSec = 50, scrollLeft = 0 } = {}) {
     const container = { listeners: [], offsetWidth: clientWidth,
         addEventListener(type, fn) { this.listeners.push({ type, fn }); }, removeEventListener() {} };
-    global.document = { getElementById: id => (id === 'waveform' ? container : null), addEventListener() {} };
+    global.document = { getElementById: id => (id === 'waveform-area' ? container : null), addEventListener() {}, removeEventListener() {} };
     // WaveSurfer sizes the wrapper Math.ceil(duration * minPxPerSec), never below the view
     const widthFor = px => Math.max(clientWidth, Math.ceil(px * duration));
     const scroller = { clientWidth, scrollWidth: widthFor(zoomPxPerSec), scrollLeft, listeners: {},

@@ -46,6 +46,9 @@ const SPACE_POINTER_RELEASABLE_INPUT_TYPES = new Set(['checkbox', 'radio']);
 // Set once the document listeners exist: init() can run twice on the page (Alpine and x-init), and
 // bindGlobalListeners binds them only on the first call
 let globalListenersBound = false;
+// Tail of the panel's save requests (see saveExportDefault). Module-level, not on the Alpine
+// object: Alpine proxies objects, and a proxied Promise throws on `.then`.
+let exportDefaultSaveChain = Promise.resolve();
 // A failed peaks request with one of these statuses means the server refuses the source itself
 // (imported file gone / changed), so the audio URL would be refused the same way: no fallback player.
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
@@ -95,7 +98,8 @@ function loadReleaseIdHelpSeen() {
         return Array.isArray(seen) ? seen.filter(id => typeof id === 'string').slice(0, RELEASE_ID_HELP_MAX_RECORDINGS) : [];
     } catch (error) { return []; }
 }
-// Wheel/pinch zoom speed: zoom factor = exp(-deltaY * rate); one 100 px wheel notch ≈ x1.35
+// Wheel zoom speed (also a Ctrl + wheel pinch; WebKit's gesture pinch follows its `scale`):
+// zoom factor = exp(-deltaY * rate); one 100 px wheel notch ≈ x1.35
 const WHEEL_ZOOM_RATE = 0.003;
 // Zoom limits in pixels per second (the lower limit is "fit to width", computed per recording)
 const MAX_ZOOM_PX_PER_SEC = 500;
@@ -1778,7 +1782,7 @@ function vinylApp() {
             this.saveExportDefault({ declick: level });
             // A scan on screen follows the panel strength ("off" scans at medium).
             const scan = this.clickScans[this.currentFileId];
-            if (scan && scan.strength !== this.clickScanStrength()) this.scanClicks();
+            if (scan && !this.clickScanMatchesPanel(scan)) this.scanClicks();
         },
 
         /**
@@ -1802,7 +1806,16 @@ function vinylApp() {
         /**
          * Persist a single export default via PUT /api/config
          */
-        async saveExportDefault(update) {
+        saveExportDefault(update) {
+            // One PUT at a time: the server saves in click order and the last reply is mirrored
+            // last, so quick clicks whose replies would swap can't leave `config` stale.
+            const save = exportDefaultSaveChain.then(() => this.putExportDefault(update));
+            exportDefaultSaveChain = save;
+            return save;
+        },
+
+        /** One panel save (never rejects); see saveExportDefault, which serializes these. */
+        async putExportDefault(update) {
             try {
                 const response = await fetch('/api/config', {
                     method: 'PUT',
@@ -5495,30 +5508,91 @@ function vinylApp() {
             };
             scroller.addEventListener('scroll', update, { passive: true });
             for (const ev of ['zoom', 'redraw', 'ready']) waveform.on(ev, update);
-            // ⌘/Ctrl + wheel, and trackpad pinch (browsers send it as Ctrl + wheel), zoom the
-            // waveform around the pointer; plain wheel keeps scrolling the page.
-            const container = document.getElementById('waveform');
+            // ⌘/Ctrl + wheel and trackpad pinch zoom the waveform around the pointer; plain wheel keeps
+            // scrolling the page. Bound on the area around the waveform (it also holds the scrollbar and
+            // the loading overlay), so Ctrl + wheel never zooms the page anywhere over it.
+            const area = document.getElementById('waveform-area');
+            // Chromium and Firefox send a pinch as Ctrl + wheel; WebKit (Safari, WKWebView) sends
+            // non-standard gesture events whose `scale` is cumulative since gesturestart.
+            let gestureActive = false, gestureStartZoom = 0, lastGesture = null;
             const wheel = event => {
-                if (waveform !== this.waveform || !(event.ctrlKey || event.metaKey)) return;
-                event.preventDefault();
-                this.wheelZoom(event, scroller);
+                if (waveform !== this.waveform) return;
+                if (event.ctrlKey || event.metaKey) {
+                    event.preventDefault();
+                    // If WebKit ever sends both for one pinch, the gesture alone zooms (no double zoom)
+                    if (!gestureActive) this.wheelZoom(event, scroller);
+                    return;
+                }
+                // A horizontal swipe over the waveform scrolls the view by hand: playback must stop pulling
+                // it back. Shift + wheel is horizontal scrolling too, though browsers may report it as deltaY.
+                // Never prevented. Over the scrollbar or the overlay nothing scrolls, so following stays.
+                const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+                const overWaveform = document.getElementById('waveform')?.contains?.(event.target) ?? true;
+                if (horizontal && overWaveform && this.waveScrollable) this.followPlayhead(false);
             };
-            container?.addEventListener('wheel', wheel, { passive: false });
+            // Gesture listeners sit on the area (scrollbar, overlay) and on the scroller inside WaveSurfer's
+            // shadow root, in case WebKit's gesture events are not composed and never leave it. An event that
+            // does bubble from the scroller to the area is handled once: a second pass would zoom again, since
+            // WaveSurfer rounds the rendered width up and the zoom read back is never exactly the one set.
+            const firstSight = event => {
+                if (event === lastGesture) return false;
+                lastGesture = event;
+                return true;
+            };
+            const gestureStart = event => {
+                if (waveform !== this.waveform || !firstSight(event)) return;
+                event.preventDefault();   // else Safari zooms the whole page
+                const duration = waveform.getDuration();
+                // Before the duration is known there is no zoom to scale: ignore this pinch (else its
+                // changes would aim at 0 px/s once loaded and snap the view to fit)
+                gestureActive = duration > 0;
+                gestureStartZoom = gestureActive ? scroller.scrollWidth / duration : 0;
+            };
+            const gestureChange = event => {
+                if (waveform !== this.waveform || !gestureActive || !firstSight(event)) return;
+                event.preventDefault();
+                this.zoomAroundPointer(gestureStartZoom * event.scale, event.clientX, scroller);
+            };
+            // Also on the document (capture): a pinch can end outside the area (the scrollbar hides at fit),
+            // and a missed gestureend would leave Ctrl + wheel swallowed. Ending twice is harmless.
+            const gestureEnd = () => { gestureActive = false; };
+            const gestureTargets = [area, scroller].filter(Boolean);
+            area?.addEventListener('wheel', wheel, { passive: false });
+            for (const target of gestureTargets) {
+                target.addEventListener('gesturestart', gestureStart, { passive: false });
+                target.addEventListener('gesturechange', gestureChange, { passive: false });
+                target.addEventListener('gestureend', gestureEnd);
+            }
+            document.addEventListener('gestureend', gestureEnd, true);
             waveform.on('destroy', () => {
                 scroller.removeEventListener('scroll', update);
-                container?.removeEventListener('wheel', wheel);
+                area?.removeEventListener('wheel', wheel);
+                for (const target of gestureTargets) {
+                    target.removeEventListener('gesturestart', gestureStart);
+                    target.removeEventListener('gesturechange', gestureChange);
+                    target.removeEventListener('gestureend', gestureEnd);
+                }
+                document.removeEventListener('gestureend', gestureEnd, true);
             });
         },
 
-        /** Zoom by a wheel/pinch delta, keeping the moment under the pointer in place. */
+        /** Zoom by a wheel delta, keeping the moment under the pointer in place. */
         wheelZoom(event, scroller) {
             const duration = this.waveform?.getDuration();
             if (!duration || !scroller.clientWidth) return;
             const lines = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;   // lines/pages -> px
             const dy = Math.max(-200, Math.min(200, event.deltaY * lines));
+            const shown = scroller.scrollWidth / duration;          // current pixels per second
+            this.zoomAroundPointer(shown * Math.exp(-dy * WHEEL_ZOOM_RATE), event.clientX, scroller);
+        },
+
+        /** Zoom to `target` px/s (clamped to fit..max), keeping the moment under `clientX` in place. */
+        zoomAroundPointer(target, clientX, scroller) {
+            const duration = this.waveform?.getDuration();
+            if (!duration || !scroller.clientWidth) return;
             const fit = fitToWidthZoom(scroller.clientWidth, duration);   // zoomed all the way out
             const shown = scroller.scrollWidth / duration;          // current pixels per second
-            const next = Math.max(fit, Math.min(MAX_ZOOM_PX_PER_SEC, shown * Math.exp(-dy * WHEEL_ZOOM_RATE)));
+            const next = Math.max(fit, Math.min(MAX_ZOOM_PX_PER_SEC, target));
             if (Math.abs(next - shown) < shown * WHEEL_ZOOM_MIN_RELATIVE_STEP) return;
             // At a clamp bound the rendered width is rounded up to whole pixels, so `shown` is never exactly
             // the bound: within one pixel of the bound counts as already there (else every further wheel
@@ -5526,7 +5600,9 @@ function vinylApp() {
             const atBound = next === fit || next === MAX_ZOOM_PX_PER_SEC;
             if (atBound && Math.abs(next - shown) * duration <= 1) return;
             this.followPlayhead(false);   // the user is looking elsewhere now: playback must not pull the view back
-            const x = event.clientX - scroller.getBoundingClientRect().left;
+            const rect = scroller.getBoundingClientRect();
+            // A gesture event without a pointer position (macOS sends one; other WebKit ports may not) anchors at the view centre
+            const x = Number.isFinite(clientX) ? clientX - rect.left : scroller.clientWidth / 2;
             const time = (scroller.scrollLeft + x) / shown;
             this.currentZoom = next;
             this.waveform.zoom(next);
@@ -6119,6 +6195,17 @@ function vinylApp() {
             return this.declick === 'off' ? 'medium' : this.declick;
         },
 
+        /**
+         * True when `scan` answers the panel's strength. Compared by the strength the panel ASKED
+         * for (`requested`), never by the one the server ran: above 48 kHz Medium and Strong run as
+         * Light (`effective_declick`), so `scan.strength` can differ from the panel for good and
+         * comparing it would re-scan forever. Off and Medium share one scan, as on the server.
+         */
+        clickScanMatchesPanel(scan) {
+            const asked = scan.requested !== undefined ? scan.requested : scan.strength;
+            return (asked === 'off' ? 'medium' : asked) === this.clickScanStrength();
+        },
+
         /** Effective click-removal strength of a track: its override, else the panel's */
         trackEffectiveDeclick(track) {
             return track && track.declick ? this.normDeclick(track.declick) : this.declick;
@@ -6164,9 +6251,12 @@ function vinylApp() {
             if (s.status !== 'done') return '';
             const n = s.times.length;
             const clicks = `${n} click${n === 1 ? '' : 's'} found`;
-            return s.requested === 'off'
-                ? `${clicks} (scanned at Medium; click removal is off)`
-                : `${clicks} at ${s.strength}`;
+            // `s.strength` is what the scan really ran at (Medium and Strong run as Light above 48 kHz)
+            if (s.requested === 'off') {
+                const level = this.declickLevels.find(l => l.id === s.strength);
+                return `${clicks} (scanned at ${level ? level.label : s.strength}; click removal is off)`;
+            }
+            return `${clicks} at ${s.strength}`;
         },
 
         /** Clicks inside the track's current [start, end); null before a scan */
@@ -6219,7 +6309,7 @@ function vinylApp() {
         /** Start a scan only if the file has none for the current strength */
         ensureClickScan() {
             const s = this.clickScanFor();
-            if (s && (s.status === 'running' || (s.status === 'done' && s.strength === this.clickScanStrength()))) return;
+            if (s && (s.status === 'running' || (s.status === 'done' && this.clickScanMatchesPanel(s)))) return;
             this.scanClicks();
         },
 
@@ -6546,7 +6636,7 @@ function vinylApp() {
                 if (seq !== this._abSeq) return;
                 if (!res.ok) throw new Error(data.detail || `Render failed (${res.status})`);
                 this.abResult = {
-                    ...data, sig, rumble: body.rumble, declick: body.declick, album: body.album_gain,
+                    ...data, sig, rumble: body.rumble, declick: data.declick || body.declick, album: body.album_gain,
                     hum: body.hum_filter ? body.hum_freq : 0, hiss: body.hiss_reduction,
                 };
                 this.abSide = 'original';
