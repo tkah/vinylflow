@@ -141,10 +141,13 @@ assert.deepStrictEqual(ends(app).slice(0, 2), [[10, 100], [100, 100.5]]);
 // ---- typed edits: a neighbour only counts when the edit actually shrinks it ----
 app = withShortMiddle();
 assert.strictEqual(app.updateTrackEnd(0, '99.8', { value: '' }), true, 'End 99.8 does not touch the short next track');
-assert.strictEqual(app.detectedTracks[0].end, 99.8); assert.strictEqual(app.toasts.length, 0);
+assert.strictEqual(app.detectedTracks[0].end, 99.8);
+// Not refused: the only toast is the "Leave a gap" offer for the touching track 2 that followed
+assert.deepStrictEqual(app.toasts.map(t => [t.type, t.action?.label]), [['info', 'Leave a gap']]);
 app = withShortMiddle();
 assert.strictEqual(app.updateTrackStart(2, '100.8', { value: '' }), true, 'Start 100.8 does not touch the short previous track');
-assert.strictEqual(app.detectedTracks[2].start, 100.8); assert.strictEqual(app.toasts.length, 0);
+assert.strictEqual(app.detectedTracks[2].start, 100.8);
+assert.deepStrictEqual(app.toasts.map(t => [t.type, t.action?.label]), [['info', 'Leave a gap']]);
 app = withShortMiddle();
 assert.strictEqual(app.updateTrackEnd(0, '100.2', { value: '' }), false, 'End 100.2 would shrink the short next track further');
 assert.match(app.toasts.at(-1).message, /track 2/i);
