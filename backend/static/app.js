@@ -410,6 +410,7 @@ function scalePeaksToRecording(peaks) {
 const CLICK_STRIP_HEIGHT = 6;
 const CLICK_STRIP_MAX_PX = 16384;   // browsers cap canvas width (~32k); CSS stretches it
 const CLICK_STRIP_COLOR = '217, 64, 50';
+const CLICK_POLL_INTERVAL_MS = 2000;   // scan status poll while running (WebSocket progress may be missed)
 
 // A/B "Removed" boost: audio element -> { ctx, source, gain } (one MediaElementSource per element)
 const _abBoostNodes = new WeakMap();
@@ -6728,7 +6729,7 @@ function vinylApp() {
                 const s = this.clickScans[fileId];
                 if (!s || s.status !== 'running') { this.stopClickPoll(fileId); return; }
                 this.fetchClickResult(fileId);
-            }, 2000);
+            }, CLICK_POLL_INTERVAL_MS);
         },
 
         stopClickPoll(fileId) {
@@ -6749,7 +6750,8 @@ function vinylApp() {
             canvas.className = 'click-density-strip';
             canvas.setAttribute('aria-hidden', 'true');
             Object.assign(canvas.style, {
-                position: 'absolute', left: '0', bottom: '0', width: '100%',
+                // top: 'auto': WaveSurfer's shadow-root CSS gives every canvas top: 0, which beats bottom
+                position: 'absolute', left: '0', top: 'auto', bottom: '0', width: '100%',
                 height: `${CLICK_STRIP_HEIGHT}px`, pointerEvents: 'none', zIndex: '9'
             });
             wrapper.appendChild(canvas);

@@ -234,7 +234,7 @@ const done = (strength, times, requested = strength) => ({ strength, requested, 
     assert.strictEqual(w.children.length, 1);
     const cv = w.children[0];
     assert.strictEqual(cv.style.pointerEvents, 'none'); assert.strictEqual(cv.style.position, 'absolute');
-    assert.strictEqual(cv.style.bottom, '0'); assert.strictEqual(cv.style.height, '6px');
+    assert.strictEqual(cv.style.bottom, '0'); assert.strictEqual(cv.style.top, 'auto', 'WaveSurfer styles canvases with top: 0, which would win over bottom'); assert.strictEqual(cv.style.height, '6px');
     assert.strictEqual(cv.width, 1000, 'spans the full scroll width'); assert.strictEqual(cv.height, 6);
     const rects = cv.calls.filter(c => c[0] === 'rect');
     assert.deepStrictEqual(rects.map(r => r[1]), [0, 100, 500, 999], 'one tick per occupied column');
