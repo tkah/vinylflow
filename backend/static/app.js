@@ -660,8 +660,14 @@ function vinylApp() {
             album_gain: false,
             replaygain: true,
             hide_support_ask: false,
-            album_description: false   // global like output_dir: not a workspace field
+            album_description: false,  // global like output_dir: not a workspace field
+            check_updates: true,       // new-version banner (GET /api/update-check)
+            dismissed_update: null     // the version whose banner was dismissed
         },
+
+        // GET /api/update-check reply: {status, current, desktop, latest?, release_url?, download_url?}
+        updateInfo: null,
+        _updateCheckSeq: 0,   // the latest loadUpdateCheck call; older replies are dropped
 
         // Wikipedia description of the selected release (from our backend; never stored). Shown
         // only while releaseId matches selectedRelease.id, so a stale state is simply hidden.
@@ -732,6 +738,7 @@ function vinylApp() {
             this.$watch('currentLocked', () => { if (this.waveform && this.waveformRegions) this.addTrackRegions(); });
 
             await this.loadConfig();
+            this.loadUpdateCheck();   // not awaited: GitHub may be slow or unreachable
             await this.loadFormats();
             // Fall back to FLAC if the remembered format isn't offered by the backend
             if (!this.availableFormats.some(f => f.id === this.outputFormat)) {
@@ -1193,7 +1200,46 @@ function vinylApp() {
                 !!(file.album_job_status && file.album_job_status !== 'complete');
         },
 
-        /** The recording in the editor is read-only while it is locked; others stay editable. */
+        /** New-version banner: a newer release is out and it is not the one the user dismissed */
+        get showUpdateBanner() {
+            const u = this.updateInfo;
+            return !!u && u.status === 'available' && !!u.latest && u.latest !== this.config.dismissed_update;
+        },
+
+        /** Ask the backend whether a newer VinylFlow is out; any failure just leaves the banner hidden */
+        async loadUpdateCheck() {
+            const seq = ++this._updateCheckSeq;
+            try {
+                const response = await fetch('/api/update-check');
+                if (!response.ok) return;
+                const data = await response.json();
+                if (seq === this._updateCheckSeq) this.updateInfo = data;   // a later check (Settings saved) wins
+            } catch (error) {
+                console.error('Update check failed:', error);
+            }
+        },
+
+        /**
+         * "Dismiss" on the banner: hidden until a newer version than this one comes out.
+         * Saved in settings.json (the desktop window starts with empty web storage every launch),
+         * sending only this key so unsaved edits in the Settings dialog are not saved with it.
+         */
+        async dismissUpdate() {
+            const version = this.updateInfo?.latest;
+            if (!version) return;
+            this.config.dismissed_update = version;
+            if (this.settingsSnapshot) this.settingsSnapshot.dismissed_update = version;   // Cancel must not bring it back
+            try {
+                await fetch('/api/config', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ dismissed_update: version })
+                });
+            } catch (error) {
+                console.error('Failed to save the dismissed version:', error);
+            }
+        },
+
         /** The support note in the "Processing Complete" card: after every export until turned off */
         get showSupportAsk() {
             return !!this.successMessage && !this.config.hide_support_ask;
@@ -1219,6 +1265,7 @@ function vinylApp() {
             }
         },
 
+        /** The recording in the editor is read-only while it is locked; others stay editable. */
         get currentLocked() {
             return !!this.currentFileId && this.isLocked(this.currentFileId);
         },
@@ -1686,6 +1733,7 @@ function vinylApp() {
                 this.settingsSnapshot = null;   // saved: nothing to roll back
                 this.showSettings = false;
                 this.loadAlbumDescription();   // the setting may have just been switched on or off
+                this.loadUpdateCheck();        // likewise "Tell me when a new version is out"
                 this.notify('Settings saved.', { type: 'success' });
             } catch (error) {
                 console.error('Failed to save config:', error);
